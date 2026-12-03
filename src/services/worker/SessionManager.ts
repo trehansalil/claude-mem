@@ -536,6 +536,7 @@ export class SessionManager {
     lastAssistantMessage?: string,
     promptNumber?: number,
     enqueuedAtEpochMs?: number,
+    cwd?: string,
   ): number {
     let session = this.sessions.get(sessionDbId);
     if (!session) {
@@ -545,7 +546,11 @@ export class SessionManager {
     const message: PendingMessage = {
       type: 'summarize',
       prompt_number: promptNumber ?? session.lastPromptNumber,
-      last_assistant_message: lastAssistantMessage
+      last_assistant_message: lastAssistantMessage,
+      // Carry the checkout like an observation does: the generator resolves
+      // the host/project model from the message's cwd, and a summary-only turn
+      // has no observation to inherit one from.
+      ...(cwd ? { cwd } : {})
     };
 
     const messageId = this.buffer.enqueue(sessionDbId, message, enqueuedAtEpochMs);
@@ -908,6 +913,26 @@ export class SessionManager {
 
   async getTotalActiveWork(): Promise<number> {
     return this.getTotalQueueDepth();
+  }
+
+  /**
+   * Live inputs discarded by expiry over this worker's lifetime (#6391).
+   *
+   * Expired inputs get no replay, so this counter is the only signal
+   * that the observer lost work; the status endpoint reports it next to the
+   * queue depth so a busy queue can be told apart from a healthy one.
+   */
+  getExpiredObserverInputCount(): number {
+    return this.buffer.getExpiredInputCount();
+  }
+
+  /**
+   * Parked inputs evicted to make room for live ones over this worker's
+   * lifetime. Parked inputs are never resent, so eviction loses nothing that
+   * would have been sent; the counter keeps the eviction visible.
+   */
+  getEvictedParkedObserverInputCount(): number {
+    return this.buffer.getEvictedParkedInputCount();
   }
 
   async isAnySessionProcessing(): Promise<boolean> {

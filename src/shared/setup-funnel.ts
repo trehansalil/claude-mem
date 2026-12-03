@@ -1,5 +1,10 @@
-/** Closed, content-free contract for the local installer's actual screens. */
-export const SETUP_STEPS = ['install', 'scan', 'reveal', 'choice', 'savings', 'checkout', 'finish-setup', 'import', 'launch', 'workspace'] as const;
+/**
+ * Closed, content-free contract for the local installer's screens. `savings` (the hosted upsell) is no longer a setup
+ * screen: the page never routes to it (setup-flow.ts RoutedSetupStep). It stays in this list because the worker's
+ * event check below takes the list from here and events already sent name it. Work View's hosted offer comes after
+ * setup, so it counts its "See plans and pricing" click as a usage event instead (usage.ts sendHostedPlansViewed).
+ */
+export const SETUP_STEPS = ['install', 'scan', 'reveal', 'choice', 'checkout', 'savings', 'finish-setup', 'import', 'launch', 'workspace'] as const;
 export type SetupStep = (typeof SETUP_STEPS)[number];
 
 // The funnel's states as they cross between the installer, the worker and the setup page. Each has its one
@@ -14,6 +19,27 @@ export type SetupBranch = (typeof SETUP_BRANCHES)[number];
 export const SETUP_MEMORY_BILLINGS = ['hosted', 'existing'] as const;
 export type SetupMemoryBilling = (typeof SETUP_MEMORY_BILLINGS)[number];
 
+/** The standalone Cloud Sync offers. Hosted generation is a separate purchase. */
+export const SETUP_CLOUD_SYNC_OFFERS = ['cloud_sync_monthly', 'cloud_sync_annual'] as const;
+export type SetupCloudSyncOffer = (typeof SETUP_CLOUD_SYNC_OFFERS)[number];
+/** Older servers must not silently substitute their bundled Pro checkout. */
+export const CLOUD_SYNC_SETUP_CONTRACT = 1 as const;
+export const PRIVATE_WORK_VIEW_URL = 'https://cmem.ai/work';
+/** Billing, cancel, card, plan and synced devices live on cmem.ai's account page. */
+export const CMEM_ACCOUNT_URL = 'https://cmem.ai/account';
+export const DEFAULT_CLOUD_SYNC_OFFER: SetupCloudSyncOffer = 'cloud_sync_monthly';
+export const CLOUD_SYNC_OFFER_TERMS: Record<SetupCloudSyncOffer, { interval: 'month' | 'year'; cents: number; trialDays: number }> = {
+  cloud_sync_monthly: { interval: 'month', cents: 1200, trialDays: 30 },
+  cloud_sync_annual: { interval: 'year', cents: 9900, trialDays: 0 },
+};
+
+/** Missing offers on old hosted choices remain the legacy bundle; own-provider Cloud defaults to monthly. */
+export function setupCloudSyncOffer(choice: { branch: SetupBranch; memoryBilling: SetupMemoryBilling; cloudSyncOffer?: SetupCloudSyncOffer }): SetupCloudSyncOffer | undefined {
+  return choice.branch === 'go' && choice.memoryBilling === 'existing'
+    ? choice.cloudSyncOffer ?? DEFAULT_CLOUD_SYNC_OFFER
+    : undefined;
+}
+
 /**
  * What the installer has done with the browser's choice. Phase 8 (checkout) picks up from `go-awaiting-checkout`:
  * the installer holds the started pairing in memory and waits for the checkout request.
@@ -27,6 +53,12 @@ export type SetupInstallerStage = (typeof SETUP_INSTALLER_STAGES)[number];
  */
 export type SetupCheckoutState = 'requested' | 'waiting' | 'paid' | 'failed';
 
+/**
+ * The device code cmem.ai issues with a pairing: XXXX-XXXX from ABCDEFGHJKMNPQRSTVWXYZ23456789. One definition for
+ * the installer's check of cmem.ai's answer and the worker's check of what the installer reports.
+ */
+export const SETUP_DEVICE_CODE_PATTERN = /^[A-HJ-KM-NP-TV-Z2-9]{4}-[A-HJ-KM-NP-TV-Z2-9]{4}$/;
+
 /** The funnel shows until `complete`, for new installs and upgrades alike. */
 export type SetupStatus = 'pending' | 'complete';
 
@@ -37,12 +69,14 @@ export type SetupStatus = 'pending' | 'complete';
  *                                       │                    └→ done        (the person keeps the prompts local)
  *                                       ├→ uploading → done                 (no prompts, so nothing to ask about)
  *                                       └→ done                             (no extractor is set)
- *   reading, checking, saving, awaiting-consent, uploading → failed
+ *   saving → organizing → done, or awaiting-consent if the owner's inference cannot finish
+ *   organizing → done also when the wait limit passes: the refresh then runs in the background
+ *   reading, checking, saving, organizing, awaiting-consent, uploading → failed
  *   done, failed → reading                                                  (the next start)
  *
  * `checking` is entered only when the transcript scan reports it.
  */
-export type SetupScanPhase = 'idle' | 'reading' | 'checking' | 'saving' | 'awaiting-consent' | 'uploading' | 'done' | 'failed';
+export type SetupScanPhase = 'idle' | 'reading' | 'checking' | 'saving' | 'organizing' | 'awaiting-consent' | 'uploading' | 'done' | 'failed';
 
 /**
  * The history upload (services/setup/history-import.ts, the only writer):
@@ -75,16 +109,20 @@ export const HISTORY_IMPORT_BATCH = 100;
  * 1M-context call. Cloud enforces this against both compressed and uncompressed bytes, plus its offline 400k-token
  * budget. One definition for the worker's refusal (hosted-intent.ts) and the consent step's warning. */
 export const INTENT_MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
-export const SETUP_ACTIONS = ['choose_memory', 'choice_committed', 'open_checkout', 'start_import', 'skip_import', 'retry_scan', 'upload_allowed', 'upload_skipped'] as const;
+/** `view_hosted_plans`: a click on "See plans and pricing" on the savings screen, which setup no longer shows; events
+ * already sent name it. Work View's hosted offer counts the same click as `work_view_hosted_plans_viewed` (usage.ts). */
+export const SETUP_ACTIONS = ['choose_memory', 'choice_committed', 'open_checkout', 'view_hosted_plans', 'start_import', 'skip_import', 'retry_scan', 'upload_allowed', 'upload_skipped'] as const;
 export type SetupAction = (typeof SETUP_ACTIONS)[number];
 export const SETUP_ERRORS = ['scan_failed', 'scan_retry_failed', 'upload_consent_failed', 'upload_too_large', 'usage_preference_failed', 'choice_failed', 'checkout_failed', 'installer_failed', 'import_failed', 'complete_failed'] as const;
 export type SetupError = (typeof SETUP_ERRORS)[number];
 export type SetupEventName = 'setup_step_viewed' | 'setup_step_transitioned' | 'setup_step_action' | 'setup_step_error' | 'setup_page_hidden' | 'setup_completed';
+/** Version 2 moves checkout ahead of the usage screen and offers the monthly trial directly on Reveal. */
+export const SETUP_FUNNEL_VERSION = 2 as const;
 export interface SetupEvent {
   event: SetupEventName;
   event_id: string;
   setup_flow_id: string;
-  setup_funnel_version: 1;
+  setup_funnel_version: 1 | typeof SETUP_FUNNEL_VERSION;
   visit_id: string;
   step: SetupStep;
   branch: SetupBranch;
@@ -94,6 +132,7 @@ export interface SetupEvent {
   to_step?: SetupStep | 'complete';
   direction?: 'forward' | 'back';
   action?: SetupAction;
+  cloud_sync_offer?: SetupCloudSyncOffer;
   error_code?: SetupError;
 }
 export interface SetupTelemetryContext { setup_flow_id: string; already_pro: boolean }
@@ -105,15 +144,16 @@ export function parseSetupEvent(value: unknown): SetupEvent | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const v = value as Record<string, unknown>;
   const base = ['event', 'event_id', 'setup_flow_id', 'setup_funnel_version', 'visit_id', 'step', 'branch', 'already_pro', 'branch_confirmed', 'occurred_at'];
-  const extra = v.event === 'setup_step_transitioned' ? ['to_step', 'direction'] : v.event === 'setup_step_action' ? ['action'] : v.event === 'setup_step_error' ? ['error_code'] : [];
+  const extra = v.event === 'setup_step_transitioned' ? ['to_step', 'direction'] : v.event === 'setup_step_action' ? ['action', 'cloud_sync_offer'] : v.event === 'setup_step_error' ? ['error_code'] : [];
   if (!member(['setup_step_viewed', 'setup_step_transitioned', 'setup_step_action', 'setup_step_error', 'setup_page_hidden', 'setup_completed'], v.event)
     || Object.keys(v).some(key => !base.includes(key) && !extra.includes(key))
     || !isSetupId(v.event_id) || !isSetupId(v.setup_flow_id) || !isSetupId(v.visit_id)
-    || v.setup_funnel_version !== 1 || !member(SETUP_STEPS, v.step)
+    || (v.setup_funnel_version !== 1 && v.setup_funnel_version !== SETUP_FUNNEL_VERSION) || !member(SETUP_STEPS, v.step)
     || !member(SETUP_BRANCHES, v.branch) || typeof v.already_pro !== 'boolean' || typeof v.branch_confirmed !== 'boolean'
     || typeof v.occurred_at !== 'number' || !Number.isSafeInteger(v.occurred_at) || v.occurred_at <= 0) return null;
   if (v.event === 'setup_step_transitioned' && ((!member(SETUP_STEPS, v.to_step) && v.to_step !== 'complete') || !member(['forward', 'back'], v.direction) || v.to_step === v.step)) return null;
   if (v.event === 'setup_step_action' && !member(SETUP_ACTIONS, v.action)) return null;
+  if (v.cloud_sync_offer !== undefined && (v.branch !== 'go' || !member(SETUP_CLOUD_SYNC_OFFERS, v.cloud_sync_offer))) return null;
   if (v.event === 'setup_step_error' && !member(SETUP_ERRORS, v.error_code)) return null;
   if ((v.event === 'setup_completed' || v.to_step === 'complete') && (v.step !== 'workspace' || (v.to_step === 'complete' && v.direction !== 'forward'))) return null;
   return v as unknown as SetupEvent;

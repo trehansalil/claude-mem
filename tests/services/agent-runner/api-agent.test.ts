@@ -46,6 +46,53 @@ describe('the API agent talks to the selected provider', () => {
     expect(calls[0].body.response_format).toBeUndefined();
   });
 
+  it('sends the preset\'s session header and its reasoning-off body when the endpoint needs them', async () => {
+    // OpenCode Go answers 400 without x-opencode-session, and ignores
+    // `reasoning: { enabled: false }` so the budget runs out while it thinks.
+    const { calls } = fakeFetch([{ body: { choices: [{ message: { content: 'ok' } }] } }]);
+    const opencode: ApiTarget = {
+      provider: 'openai-compatible',
+      url: 'https://opencode.ai/inference/go/openai/v1/chat/completions',
+      apiKey: 'sk-go-test',
+      model: 'deepseek-v4.1-flash',
+      sessionHeader: 'x-opencode-session',
+      reasoningOff: 'effort-none',
+    };
+    await askApiTarget(opencode, 'the question', { sessionId: 'ses-run-1' });
+    expect(calls[0].headers['x-opencode-session']).toBe('ses-run-1');
+    expect(calls[0].body.reasoning).toBeUndefined();
+    expect(calls[0].body.reasoning_effort).toBe('none');
+  });
+
+  it('sends explicit effort once and strips it on a schema refusal, including from the extra body', async () => {
+    const { calls } = fakeFetch([{ status: 422, text: "Unknown field 'reasoning_effort'" }, {}]);
+    const go: ApiTarget = {
+      provider: 'openai-compatible', url: 'https://llm.test/v1', apiKey: 'sk-test', model: 'beam-free',
+      reasoningOff: 'effort-none', reasoningEffort: 'max', extraBody: { reasoning_effort: 'low' },
+    };
+    await askApiTarget(go, 'first');
+    await askApiTarget(go, 'next');
+    expect(calls.map(call => call.body.reasoning_effort)).toEqual(['max', undefined, undefined]);
+    expect(calls.every(call => !('reasoning' in call.body))).toBe(true);
+  });
+
+  it('gives each step its own session id when the caller does not name one', async () => {
+    const { calls } = fakeFetch([{ body: { choices: [{ message: { content: 'ok' } }] } }]);
+    const opencode: ApiTarget = {
+      provider: 'openai-compatible',
+      url: 'https://opencode.ai/inference/go/openai/v1/chat/completions',
+      apiKey: 'sk-go-test',
+      model: 'deepseek-v4.1-flash',
+      sessionHeader: 'x-opencode-session',
+    };
+    await askApiTarget(opencode, 'first');
+    await askApiTarget(opencode, 'second');
+    const [first, second] = calls.map(call => call.headers['x-opencode-session']);
+    expect(typeof first).toBe('string');
+    expect(first.length).toBeGreaterThan(0);
+    expect(second).not.toBe(first);
+  });
+
   it('asks for the step\'s answer shape when the step names one', async () => {
     const { calls } = fakeFetch([{ body: { choices: [{ message: { content: '{}' } }] } }]);
     const schema = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false };
@@ -59,6 +106,22 @@ describe('the API agent talks to the selected provider', () => {
     await expect(askApiTarget(target(), 'the question')).rejects.toThrow(/finish reason: length/);
     expect(calls.length).toBe(1);
     expect(calls[0].body.max_tokens).toBe(16_000);
+  });
+
+  it('a cut-off answer keeps its raw text on the error and says why raising the limit is not the fix', async () => {
+    // #6432: the output that runs to the cap is degenerate (repetition, malformed JSON), at any limit —
+    // the same failure at 16k, 32k and 100k. The error must not read as "the answer was too big", and
+    // the raw text must ride on the error so the caller can keep it in failed-answers/ for diagnosis.
+    const partial = '{"groups": [{"title": "Cards", "conversations": [   ';
+    const { calls } = fakeFetch([{ body: { choices: [{ finish_reason: 'length', message: { content: partial } }] } }]);
+    const error = await askApiTarget(target(), 'the question').then(() => null, (caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/finish reason: length/);
+    expect((error as Error).message).toMatch(/degenerated/);
+    expect((error as Error).message).toMatch(/a larger limit will not help/);
+    expect((error as Error).message).toMatch(/raise CLAUDE_MEM_WORK_VIEW_MAX_OUTPUT_TOKENS/);
+    expect((error as { rawAnswer?: unknown }).rawAnswer).toBe(partial);
+    expect(calls.length).toBe(1);
   });
 
   it('turns off Bun\'s fetch idle timeout, so a long silent answer runs to the request deadline', async () => {
@@ -193,7 +256,7 @@ describe('the API target follows the selected provider', () => {
   };
 
   it('resolves OpenRouter\'s endpoint, key and model', async () => {
-    await withSettings({ CLAUDE_MEM_PROVIDER: 'openrouter', CLAUDE_MEM_OPENROUTER_API_KEY: 'sk-or-test', CLAUDE_MEM_OPENROUTER_MODEL: 'vendor/model' }, path => {
+    await withSettings({ CLAUDE_MEM_PROVIDER: 'openrouter', CLAUDE_MEM_OPENROUTER_API_KEY: 'sk-or-test', CLAUDE_MEM_OPENROUTER_MODEL: 'vendor/model', CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT: 'max' }, path => {
       const resolution = resolveApiTarget(path);
       expect(resolution.target).toEqual({ provider: 'openrouter', url: 'https://openrouter.ai/api/v1/chat/completions', apiKey: 'sk-or-test', model: 'vendor/model' });
     });
@@ -204,6 +267,34 @@ describe('the API target follows the selected provider', () => {
       const resolution = resolveApiTarget(path);
       expect(resolution.target).toEqual({ provider: 'openai-compatible', url: 'https://llm.test/v1/chat/completions', apiKey: 'sk-test', model: 'local/model' });
     });
+  });
+
+  it('carries the preset\'s OpenCode Go session header and reasoning body into the target', async () => {
+    await withSettings({ CLAUDE_MEM_PROVIDER: 'openai-compatible', CLAUDE_MEM_OPENAI_COMPAT_PRESET: 'opencode-go', CLAUDE_MEM_OPENAI_COMPAT_API_KEY: 'sk-test', CLAUDE_MEM_OPENAI_COMPAT_MODEL: 'deepseek-v4.1-flash', CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT: 'xhigh' }, path => {
+      const target = resolveApiTarget(path).target;
+      expect(target?.url).toBe('https://opencode.ai/inference/go/openai/v1/chat/completions');
+      expect(target?.sessionHeader).toBe('x-opencode-session');
+      expect(target?.reasoningOff).toBe('effort-none');
+      expect(target?.reasoningEffort).toBe('xhigh');
+    });
+  });
+
+  it('reads the effort trimmed and in any case, and warns once on a value it cannot send', async () => {
+    const base = { CLAUDE_MEM_PROVIDER: 'openai-compatible', CLAUDE_MEM_OPENAI_COMPAT_PRESET: 'opencode-go', CLAUDE_MEM_OPENAI_COMPAT_API_KEY: 'sk-test', CLAUDE_MEM_OPENAI_COMPAT_MODEL: 'beam-free' };
+    await withSettings({ ...base, CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT: ' High ' }, path => {
+      expect(resolveApiTarget(path).target?.reasoningEffort).toBe('high');
+    });
+    const warn = spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      await withSettings({ ...base, CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT: 'hgih-api-agent' }, path => {
+        expect(resolveApiTarget(path).target?.reasoningEffort).toBeUndefined();
+        expect(resolveApiTarget(path).target?.reasoningOff).toBe('effort-none');
+      });
+      const warnings = warn.mock.calls.filter(call => String(call[1]).includes('CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT "hgih-api-agent"'));
+      expect(warnings).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('has no target on a provider that is not an API endpoint', async () => {

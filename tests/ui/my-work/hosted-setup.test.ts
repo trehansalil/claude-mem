@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { buildSync } from 'esbuild';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import type { RevealSets } from '../../../src/ui/my-work/src/setup/setup-reveal';
 
 // Compile the real component and source together: no DOM package or paid service is needed.
 const compiled = buildSync({
@@ -12,13 +13,13 @@ const compiled = buildSync({
       import { ScanScreen } from './src/setup/screens/scan-screen';
       import { RevealScreen } from './src/setup/screens/reveal-screen';
       import { InstallScreen } from './src/setup/screens/install-screen';
-      export const renderReveal = (agents, reveal, extraction, uploadedAgents = null, hostedNotice = null, skipped = false) => renderToStaticMarkup(<RevealScreen agents={agents} reveal={reveal} extraction={extraction} uploadedAgents={uploadedAgents} recentPrompts={[]} hostedNotice={hostedNotice} skipped={skipped} onContinue={() => {}} />);
+      export const renderReveal = (agents, reveal, extraction, uploadedAgents = null, hostedNotice = null, skipped = false, options = {}) => renderToStaticMarkup(<RevealScreen agents={agents} reveal={reveal} extraction={extraction} uploadedAgents={uploadedAgents} recentPrompts={[]} hostedNotice={hostedNotice} skipped={skipped} onContinue={() => {}} {...options} />);
       export { localSetupSource, EMPTY_SETUP_DATA, setupPending, setupToolsForInstall, toSetupFailure, SetupRequestError, connectionFailureAbove } from './src/setup/setup-data';
       export const renderInstall = (install) => renderToStaticMarkup(<InstallScreen install={install} onInstall={async () => {}} />);
       export { SAMPLE_REQUESTS } from './src/data';
       export { SAMPLE_FOCUS_AREAS } from './src/data-goals';
-      export const renderScan = (scan, preferenceError = null, retrying = false, retryError = null, consentError = null, consentSending = false) => renderToStaticMarkup(
-        <ScanScreen scan={scan} onImproveProductChange={() => {}} onConfirmUpload={() => {}} consentError={consentError} consentSending={consentSending} preferenceError={preferenceError} onRetry={() => {}} retrying={retrying} retryError={retryError} />
+      export const renderScan = (scan, preferenceError = null, retrying = false, retryError = null, consentError = null, consentSending = false, extra = {}) => renderToStaticMarkup(
+        <ScanScreen scan={scan} onImproveProductChange={() => {}} onConfirmUpload={() => {}} consentError={consentError} consentSending={consentSending} preferenceError={preferenceError} onRetry={() => {}} retrying={retrying} retryError={retryError} {...extra} />
       );
     `,
   },
@@ -83,12 +84,12 @@ describe('browser installation', () => {
   it('shows actual agents, optional preferences and a selectable installation before scanning', () => {
     const app = fixture();
     const html = app.renderInstall(installState());
-    expect(html).toContain('Where do you work?');
+    expect(html).toContain('Give your agents memory');
     expect(html).toContain('Cursor');
     expect(html).toContain('Codex CLI');
     expect(html).toContain('Skills and preferences');
     expect(html).toContain('Claude model');
-    expect(html).toContain('Install and continue');
+    expect(html).toContain('Set up my agents');
     expect(html).toMatch(/<input[^>]*checked=""[^>]*value="cursor"/);
     expect(html).not.toContain('Install Claude Code too');
   });
@@ -236,15 +237,15 @@ describe('hosted setup scan control', () => {
     expect(initial.indexOf('<progress')).toBeLessThan(initial.indexOf(checkbox));
     expect(app.renderScan(scan({ phase: 'reading', improveProduct: true }))).toContain('checked=""');
     expect(app.renderScan(scan({ phase: 'reading', improveProduct: false }))).not.toContain('checked=""');
-    expect(initial).not.toContain('Discover My Work, Rules &amp; Focus');
-    const consent = app.renderScan(scan({ phase: 'awaiting-consent' }));
-    expect(consent).toContain('Discover My Work, Rules &amp; Focus');
-    // Phase 8: "Skip this step" is "Skip the scan" in both scan states that offer it.
-    expect(consent).toContain('Skip the scan');
+    expect(initial).not.toContain('Find my focus areas');
+    const consent = app.renderScan(scan({ phase: 'awaiting-consent', agents: [{ id: 'codex', label: 'Codex', detected: true, prompts: 3 }] }));
+    expect(consent).toContain('Find my focus areas');
+    expect(consent).toContain('Include recent conversations');
+    expect(consent).not.toContain('Skip the scan');
     // The shared Button carries "disabled:" in its classes, so look at the Discover button's own attributes. A missing
     // button fails here, so the checks below can never pass on an empty match.
     const discover = (html: string) => {
-      const button = html.match(/<button[^>]*>Discover My Work, Rules &amp; Focus<\/button>/)?.[0];
+      const button = html.match(/<button[^>]*>Find my focus areas[^<]*</)?.[0];
       if (!button) throw new Error('The Discover button is missing');
       return button;
     };
@@ -258,11 +259,11 @@ describe('hosted setup scan control', () => {
     expect(refusedConsent).toContain('role="alert"');
     expect(refusedConsent).toContain('Couldn’t send your choice.');
     expect(refusedConsent).toContain('your prompts may already have been uploaded');
-    expect(refusedConsent).toContain('<pre>Could not send your choice</pre>');
+    expect(refusedConsent).toContain('<pre class="font-terminal">Could not send your choice</pre>');
     expect(app.renderScan(scan({ phase: 'awaiting-consent', agents: [{ id: 'codex', label: 'Codex', detected: true, prompts: 3, canRunSetup: null, cannotRunReason: null }] }))).toContain('Codex (3 messages)');
     // The upload details are folded: kept in the markup, closed until opened.
     const visibleConsent = consent.replace(/<div data-state="closed"[^>]*data-slot="collapsible-content"[^>]*>[\s\S]*?<\/div>/g, '');
-    expect(visibleConsent).toContain('Claude-Mem scans your transcripts to automatically discover your existing work, your preferences, and what you’re focused on.');
+    expect(visibleConsent).toContain('Claude-Mem uses the last 30 days of conversations to find your projects and preferences.');
     expect(visibleConsent).toContain('Selected messages are sent to cmem.ai and an AI provider.');
     expect(visibleConsent).not.toContain('session IDs');
     expect(visibleConsent).not.toContain('timestamps');
@@ -273,56 +274,105 @@ describe('hosted setup scan control', () => {
     expect(app.renderScan(scan({ phase: 'uploading' }))).toContain('disabled=""');
   });
 
-  it('puts discovering existing work on the one navy button and keeps Skip the scan beside it', () => {
+  it('offers a secondary Continue at 98% and words the part of the refresh that has not landed', () => {
     const app = fixture();
-    const html = app.renderScan(scan({ phase: 'awaiting-consent', agents: [{ id: 'codex', label: 'Codex', detected: true, prompts: 3, canRunSetup: null, cannotRunReason: null }] }));
-    // Phase 8's bottom row: the outlined Skip, then the screen's one navy (primary) button on the right.
-    const buttons = [...html.matchAll(/<button[^>]*class="[^"]*\b(primary|secondary)"[^>]*>(Skip the scan|Discover My Work, Rules &amp; Focus)</g)];
-    expect(buttons.map(match => match[2])).toEqual(['Skip the scan', 'Discover My Work, Rules &amp; Focus']);
-    expect(buttons.map(match => match[1])).toEqual(['secondary', 'primary']);
+    const organizing = app.renderScan(scan({ phase: 'organizing', percent: 98 }), null, false, null, null, false, {
+      organizingStep: 'work', onContinueScan: () => {},
+    });
+    expect(organizing).toContain('Finding the context behind your work.');
+    const continueButton = organizing.match(/<button[^>]*>Continue[^<]*</)?.[0];
+    if (!continueButton) throw new Error('The 98% Continue is missing');
+    // The scan's one filled button stays the consent action; Continue is the outlined way forward.
+    expect(continueButton).toContain('secondary');
+    expect(organizing).not.toContain('Find my focus areas');
+
+    const continuing = app.renderScan(scan({ phase: 'organizing', percent: 98 }), null, false, null, null, false, {
+      organizingStep: 'work', onContinueScan: () => {}, continuing: true,
+    });
+    expect(continuing).toContain('aria-busy="true"');
+    expect(continuing).toContain('Continuing…');
+
+    const failed = app.renderScan(scan({ phase: 'organizing', percent: 98 }), null, false, null, null, false, {
+      organizingStep: 'work', onContinueScan: () => {}, continueError: { kind: 'refused', detail: 'The worker refused.' },
+    });
+    expect(failed).toContain('Couldn’t end the wait.');
+    expect(failed).toContain('The worker refused.');
+
+    // Below 98% the action is not offered: the page still moves on by itself. The button's label is followed by its
+    // arrow, so match the opening instead of a closing '>Continue<'.
+    expect(app.renderScan(scan({ phase: 'saving', percent: 96 }), null, false, null, null, false, { onContinueScan: () => {} })).not.toContain('>Continue');
   });
 
-  it('dims Discover with the reason when the selected tools are over the upload cap, and keeps Skip the scan on', () => {
+  it('shows one forward action for the selected conversations and for starting with new work', () => {
+    const app = fixture();
+    const populated = app.renderScan(scan({ phase: 'awaiting-consent', agents: [{ id: 'codex', label: 'Codex', detected: true, prompts: 3 }] }));
+    expect(populated).toMatch(/<button[^>]*class="[^"]*primary"[^>]*>Find my focus areas/);
+    expect(populated).not.toContain('Skip the scan');
+    const empty = app.renderScan(scan({ phase: 'awaiting-consent', agents: [] }));
+    expect(empty).toMatch(/<button[^>]*class="[^"]*primary"[^>]*>Continue with new work/);
+  });
+
+  it('explains how to reduce an oversized upload and keeps the inclusion control available', () => {
     const app = fixture();
     const agent = (id: string, uploadBytes: number) => ({ id, label: id, detected: true, prompts: 3, canRunSetup: null, cannotRunReason: null, uploadBytes });
     const button = (html: string, label: string) => {
-      const found = html.match(new RegExp(`<button[^>]*>${label}</button>`))?.[0];
+      const found = html.match(new RegExp(`<button[^>]*>${label}[^<]*<`))?.[0];
       if (!found) throw new Error(`The ${label} button is missing`);
       return found;
     };
     const halfCap = 1024 * 1024;
     const fits = app.renderScan(scan({ phase: 'awaiting-consent', agents: [agent('codex', halfCap), agent('claude-code', halfCap)] }));
-    expect(fits).not.toContain('Too much for one upload');
-    expect(button(fits, 'Discover My Work, Rules &amp; Focus')).not.toContain('aria-disabled="true"');
+    expect(fits).not.toContain('Choose fewer tools');
+    expect(button(fits, 'Find my focus areas')).not.toContain('aria-disabled="true"');
     const over = app.renderScan(scan({ phase: 'awaiting-consent', agents: [agent('codex', halfCap), agent('claude-code', halfCap + 1)] }));
-    expect(over).toContain('id="setup-waiting-line" class="setup-waiting">Too much for one upload. Untick a tool or skip the scan.');
-    expect(button(over, 'Discover My Work, Rules &amp; Focus')).toContain('aria-disabled="true"');
-    expect(button(over, 'Discover My Work, Rules &amp; Focus')).toContain('aria-describedby="setup-waiting-line"');
-    expect(button(over, 'Skip the scan')).not.toContain('aria-disabled="true"');
+    expect(over).toContain('id="setup-waiting-line" class="setup-waiting">Choose fewer tools or turn off recent conversations to continue.');
+    expect(button(over, 'Find my focus areas')).toContain('aria-disabled="true"');
+    expect(button(over, 'Find my focus areas')).toContain('aria-describedby="setup-waiting-line"');
+    expect(over).toContain('Include recent conversations');
   });
 
   it('shows the skipped-step message only when the person actually skipped', () => {
     const app = fixture();
     const agents = [{ id: 'codex', label: 'Codex', detected: true, prompts: 3, canRunSetup: null, cannotRunReason: null }];
-    const empty = { goals: [], work: [], rules: [] };
+    const empty = { goalCount: 0, workCount: 0, ruleCount: 0 };
     const local = app.renderReveal(agents, empty, { state: 'ok', step: null }, []);
-    expect(local).toContain('You skipped this step.');
-    expect(local).not.toContain('Your work is starting to connect.');
+    expect(local).toContain('Your agents can build memory as you work.');
+    expect(local).not.toContain('Your recent work');
     // An upload that came back with nothing must never be described as "nothing was uploaded".
     const uploadedEmpty = app.renderReveal(agents, empty, { state: 'ok', step: null }, ['codex']);
-    expect(uploadedEmpty).not.toContain('You skipped this step.');
+    expect(uploadedEmpty).not.toContain('Your agents can build memory as you work.');
     expect(uploadedEmpty).not.toContain('Nothing was uploaded');
-    expect(app.renderReveal(agents, { goals: null, work: null, rules: null }, { state: 'running', step: 'goals' }, ['codex'])).toContain('Your work is starting to connect.');
+    expect(app.renderReveal(agents, { goalCount: null, workCount: null, ruleCount: null }, { state: 'running', step: 'goals' }, ['codex'])).toContain('Your recent work');
+  });
+
+  it('shows installed agents and the trial on a completed empty scan, and preserves saved or unreadable work', () => {
+    const app = fixture();
+    const ready = { scanComplete: true, installedAgentCount: 6, onStartTrial: () => {} };
+    const empty = { goalCount: 0, workCount: 0, ruleCount: 0, focusAreas: [], requests: [] };
+    const render = (reveal: RevealSets = empty, state = 'ok', options = ready) =>
+      app.renderReveal([], reveal, { state, step: null }, [], null, false, options);
+    expect(render()).toContain('6 agents are set up');
+    expect(render(empty, 'ok', { ...ready, installedAgentCount: 1 })).toContain('1 agent is set up');
+    expect(render()).toContain('Try Cloud Sync free for 30 days');
+    expect(render()).toContain('No card needed for your first 30 days.');
+    expect(render()).toContain('Continue for $12/month if you choose.');
+    expect(render()).not.toContain('No focus areas found');
+    expect(render()).not.toContain('What else came through');
+    // Once areas land, the headline is the takeaway: how many the scan found (design pass Phase 12, Claude D21).
+    expect(render({ ...empty, focusAreas: app.SAMPLE_FOCUS_AREAS })).toMatch(/>We found \d+ focus areas in your work\.</);
+    expect(render({ ...empty, requestReadErrorCount: 1 })).toContain('Some requests could not be read');
+    expect(render(empty, 'failed')).toContain('Couldn’t finish connecting your work');
+    expect(render(empty, 'running')).toContain('Your recent work');
   });
 
   it('counts requests already linked to an area while other work is still connecting or unreadable', () => {
     const app = fixture();
     const agents = [{ id: 'codex', label: 'Codex', detected: true, prompts: 3, canRunSetup: null, cannotRunReason: null }];
     const running = { state: 'running', step: 'work' };
-    const linked = app.renderReveal(agents, { goals: [], work: null, rules: null, focusAreas: app.SAMPLE_FOCUS_AREAS, requests: app.SAMPLE_REQUESTS, requestReadErrorCount: 1 }, running, ['codex']);
+    const linked = app.renderReveal(agents, { goalCount: 0, workCount: null, ruleCount: null, focusAreas: app.SAMPLE_FOCUS_AREAS, requests: app.SAMPLE_REQUESTS, requestReadErrorCount: 1 }, running, ['codex']);
     expect(linked).toMatch(/>[1-9]\d* requests?</);
     expect(linked).toContain('Some work could not be read');
-    const unlinked = app.renderReveal(agents, { goals: [], work: null, rules: null, focusAreas: app.SAMPLE_FOCUS_AREAS, requests: [], requestReadErrorCount: 0 }, running, ['codex']);
+    const unlinked = app.renderReveal(agents, { goalCount: 0, workCount: null, ruleCount: null, focusAreas: app.SAMPLE_FOCUS_AREAS, requests: [], requestReadErrorCount: 0 }, running, ['codex']);
     expect(unlinked).toContain('Connecting work…');
     expect(unlinked).not.toContain('Some work could not be read');
   });
@@ -332,11 +382,11 @@ describe('hosted setup scan control', () => {
     const agents = [{ id: 'codex', label: 'Codex', detected: true, prompts: 3 }];
     const notice = 'Automatic organization is temporarily unavailable. You can continue setting up Claude-Mem.';
     for (const uploaded of [[], ['codex']]) {
-      const html = app.renderReveal(agents, { goals: [], work: [], rules: [] }, { state: 'ok', step: null }, uploaded, notice);
+      const html = app.renderReveal(agents, { goalCount: 0, workCount: 0, ruleCount: 0 }, { state: 'ok', step: null }, uploaded, notice);
       expect(html).toContain(notice);
-      expect(html).toContain('Continue setup.');
+      expect(html).toContain('Start with your next session');
       expect(html).not.toContain('already knows your work');
-      expect(html).not.toContain('You skipped this step.');
+      expect(html).not.toContain('Your agents can build memory as you work.');
       expect(html).not.toContain('daily budget');
     }
   });
@@ -345,11 +395,14 @@ describe('hosted setup scan control', () => {
     const app = fixture();
     const agents = [{ id: 'codex', label: 'Codex', detected: true, prompts: 3 }];
     const notice = 'Automatic organization is temporarily unavailable. You can continue setting up Claude-Mem.';
-    const saved = { goals: null, work: null, rules: [{ id: 'saved', text: 'Test the change.', quote: 'an earlier quote', quotedAt: '2026-10-01T00:00:00.000Z' }] };
+    // A rule an earlier run saved: the Reveal counts it as a result (it lives in the app, My Rules, since setup's "What
+    // else came through" went in design pass Phase 12), and does not credit it to this upload's messages.
+    const saved = { goalCount: null, workCount: null, ruleCount: 1 };
     const html = app.renderReveal(agents, saved, { state: 'ok', step: null }, ['codex'], notice);
     expect(html).toContain(notice);
-    expect(html).toContain('an earlier quote');
     expect(html).not.toContain('From 3 messages');
+    expect(html).not.toContain('3 messages from Codex');
+    expect(html).not.toContain('Start with your next session');
   });
 
   it('credits the results only to the tools that were uploaded', () => {
@@ -358,8 +411,8 @@ describe('hosted setup scan control', () => {
       { id: 'codex', label: 'Codex', detected: true, prompts: 3, canRunSetup: null, cannotRunReason: null },
       { id: 'claude-code', label: 'Claude Code', detected: true, prompts: 7, canRunSetup: null, cannotRunReason: null },
     ];
-    const html = app.renderReveal(agents, { goals: null, work: null, rules: null }, { state: 'running', step: 'goals' }, ['codex']);
-    expect(html).toContain('From 3 messages across Codex');
+    const html = app.renderReveal(agents, { goalCount: null, workCount: null, ruleCount: null }, { state: 'running', step: 'goals' }, ['codex']);
+    expect(html).toContain('3 messages from Codex');
     expect(html).not.toContain('Claude Code');
   });
 
@@ -368,10 +421,10 @@ describe('hosted setup scan control', () => {
     const html = app.renderScan(scan({ phase: 'failed', percent: 40, error: 'Hosted extraction exceeded the upload limit.' }), { kind: 'unreachable', detail: 'Failed to fetch' });
     expect(html.match(/role="alert"/g)).toHaveLength(2);
     expect(html).toContain('The scan stopped.');
-    expect(html).toContain('<pre>Hosted extraction exceeded the upload limit.</pre>');
+    expect(html).toContain('<pre class="font-terminal">Hosted extraction exceeded the upload limit.</pre>');
     expect(html).toContain('Couldn’t save this choice.');
     expect(html).toContain('Can’t reach claude-mem on this computer.');
-    expect(html).toContain('<pre>Failed to fetch</pre>');
+    expect(html).toContain('<pre class="font-terminal">Failed to fetch</pre>');
   });
 
   it('shows the server message from a failed anonymous upload on the scan screen', async () => {
@@ -387,7 +440,7 @@ describe('hosted setup scan control', () => {
     Stream.latest.send('setup-scan', scan({ phase: 'failed', error: message }));
     const stopped = app.renderScan(latest.scan);
     expect(stopped).toContain('role="alert"');
-    expect(stopped).toContain(`<pre>${message}</pre>`);
+    expect(stopped).toContain(`<pre class="font-terminal">${message}</pre>`);
     stop();
   });
 
@@ -403,7 +456,7 @@ describe('hosted setup scan control', () => {
     expect(retrying).toContain('Starting again…');
     const refused = app.renderScan(failed, null, false, { kind: 'refused', detail: 'The setup service is unavailable.' });
     expect(refused).toContain('Couldn’t start the scan again.');
-    expect(refused).toContain('<pre>The setup service is unavailable.</pre>');
+    expect(refused).toContain('<pre class="font-terminal">The setup service is unavailable.</pre>');
   });
 
   it('does not repeat a failed extraction until requested, then applies retry progress and results', async () => {
@@ -484,7 +537,7 @@ describe('hosted setup scan control', () => {
     });
     Stream.latest.send('setup-scan', scan({ phase: 'done', done: true, percent: 100, improveProduct: false }));
     expect(latest.scan.done).toBe(true);
-    expect(latest.reveal.work[0].title).toBe('Ship the upload');
+    expect(latest.reveal.workCount).toBe(1);
     expect(latest.scan.phase).toBe('done');
     stop();
   });
@@ -731,6 +784,26 @@ describe('setup failures in plain words', () => {
     stop();
   });
 
+  it('sends the 98% Continue to the worker and shows its finished scan', async () => {
+    const app = fixture();
+    const organizing = scan({ phase: 'organizing', percent: 98, agents: [] });
+    const done = { ...organizing, phase: 'done', done: true, percent: 100 };
+    const posts: string[] = [];
+    useNetwork((url, init) => {
+      if (url === '/api/setup/scan/continue') { posts.push(url); return Response.json(done); }
+      if (url === '/api/setup/scan' && init.method === 'POST') return Response.json(organizing);
+      return url === '/api/setup/state' ? Response.json({ status: 'pending', alreadyPro: false }) : Response.json(organizing);
+    });
+    let latest: any;
+    const stop = app.localSetupSource.subscribe((data: any) => { latest = data; });
+    await until(() => latest?.scan.phase === 'organizing');
+    await app.localSetupSource.continueScan();
+    expect(posts).toEqual(['/api/setup/scan/continue']);
+    // The answer is what makes scanComplete true, so the page can leave the scan on the same click.
+    expect(latest.scan).toMatchObject({ phase: 'done', done: true, percent: 100 });
+    stop();
+  });
+
   it('starts nothing again after a Stop when the event stream reconnects or the worker restarts', async () => {
     const app = fixture();
     const posts: Array<{ url: string; body: unknown }> = [];
@@ -804,6 +877,19 @@ describe('setup failures in plain words', () => {
     expect(await refused.then(() => null, (error: unknown) => app.toSetupFailure(error))).toEqual({ kind: 'refused', detail: 'No import is running, so there is nothing to stop.' });
     expect(latest.historyImport).toMatchObject({ state: 'running', sent: 0 });
 
+    // A failed run keeps its structured refusal status and message, while non-failed runs drop them.
+    Stream.latest.send('setup-import', { ...run, state: 'failed', error: 'cmem.ai refused the import (HTTP 402: Your CMEM Pro subscription has ended.).', errorStatus: 402, errorMessage: 'Your CMEM Pro subscription has ended.' });
+    expect(latest.historyImport).toEqual({
+      state: 'failed',
+      percent: 40,
+      imported: 51,
+      error: 'cmem.ai refused the import (HTTP 402: Your CMEM Pro subscription has ended.).',
+      errorStatus: 402,
+      errorMessage: 'Your CMEM Pro subscription has ended.',
+      sent: 51,
+      total: 128,
+    });
+
     // A state this page has no words for (a newer worker's) is not shown as anything, so it is never called running.
     Stream.latest.send('setup-import', { ...run, state: 'paused' });
     expect(latest.historyImport).toBeNull();
@@ -813,14 +899,135 @@ describe('setup failures in plain words', () => {
   it('says the scan was skipped only when the person skipped it and nothing came back', () => {
     const app = fixture();
     const agents = [{ id: 'codex', label: 'Codex', detected: true, prompts: 3, canRunSetup: null, cannotRunReason: null }];
-    const nothing = { goals: null, work: null, rules: null, focusAreas: null, requests: [] };
+    const nothing = { goalCount: null, workCount: null, ruleCount: null, focusAreas: null, requests: [] };
     const skipped = app.renderReveal(agents, nothing, null, null, null, true);
-    expect(skipped).toContain('You skipped this step.');
-    expect(skipped).toContain('Continue setup.');
+    expect(skipped).toContain('Your agents can build memory as you work.');
+    expect(skipped).toContain('Start with your next session');
     // Results from an earlier run still show after a skip, and the page does not call them skipped.
     const earlier = app.renderReveal(agents, { ...nothing, focusAreas: app.SAMPLE_FOCUS_AREAS, requests: app.SAMPLE_REQUESTS }, null, null, null, true);
-    expect(earlier).not.toContain('You skipped this step.');
+    expect(earlier).not.toContain('Your agents can build memory as you work.');
     expect(earlier).toContain('Your focus areas');
-    expect(app.renderReveal(agents, nothing, { state: 'running', step: 'goals' }, ['codex'])).not.toContain('You skipped this step.');
+    expect(app.renderReveal(agents, nothing, { state: 'running', step: 'goals' }, ['codex'])).not.toContain('Your agents can build memory as you work.');
+  });
+});
+
+// The page reads the device code from the origin-guarded route each time a setup-state frame says one waits
+// (setup-data.ts readDeviceCode): the newest read wins, a 404 takes the code away, and frames keep the shown code.
+describe('setup page device code', () => {
+  const waitingFrame = { status: 'pending', alreadyPro: false, checkout: { state: 'waiting', error: null, deviceCodeWaiting: true } };
+  function codeNetwork() {
+    const reads: Array<ReturnType<typeof deferred<Response>>> = [];
+    useNetwork((url) => {
+      if (url === '/api/setup/checkout/device-code') { const read = deferred<Response>(); reads.push(read); return read.promise; }
+      // The initial reads stay unanswered, so only the frames below drive the setup state.
+      return new Promise<Response>(() => {});
+    });
+    return reads;
+  }
+
+  it('keeps the shown code between frames until the next read answers', async () => {
+    const app = fixture();
+    const reads = codeNetwork();
+    let latest: any;
+    const stop = app.localSetupSource.subscribe((data: any) => { latest = data; });
+    Stream.latest.send('setup-state', waitingFrame);
+    await until(() => reads.length === 1);
+    reads[0].resolve(Response.json({ userCode: 'K7QM-4XPT', expiresAt: '2099-01-01T00:00:00.000Z' }));
+    await until(() => latest.checkout?.userCode === 'K7QM-4XPT');
+    expect(latest.checkout.expiresAt).toBe('2099-01-01T00:00:00.000Z');
+    Stream.latest.send('setup-state', waitingFrame);
+    await until(() => reads.length === 2);
+    expect(latest.checkout).toMatchObject({ state: 'waiting', userCode: 'K7QM-4XPT', expiresAt: '2099-01-01T00:00:00.000Z' });
+    stop();
+  });
+
+  it('discards a late answer to an older read', async () => {
+    const app = fixture();
+    const reads = codeNetwork();
+    let latest: any;
+    const stop = app.localSetupSource.subscribe((data: any) => { latest = data; });
+    Stream.latest.send('setup-state', waitingFrame);
+    Stream.latest.send('setup-state', waitingFrame);
+    await until(() => reads.length === 2);
+    reads[1].resolve(Response.json({ userCode: 'CCCC-DDDD', expiresAt: null }));
+    await until(() => latest.checkout?.userCode === 'CCCC-DDDD');
+    reads[0].resolve(Response.json({ userCode: 'AAAA-BBBB', expiresAt: null }));
+    await settle();
+    await settle();
+    expect(latest.checkout.userCode).toBe('CCCC-DDDD');
+    stop();
+  });
+
+  it('takes the code away only when the route answers that none waits, and keeps it on any other failure', async () => {
+    const app = fixture();
+    const reads = codeNetwork();
+    let latest: any;
+    const stop = app.localSetupSource.subscribe((data: any) => { latest = data; });
+    Stream.latest.send('setup-state', waitingFrame);
+    await until(() => reads.length === 1);
+    reads[0].resolve(Response.json({ userCode: 'K7QM-4XPT', expiresAt: null }));
+    await until(() => latest.checkout?.userCode === 'K7QM-4XPT');
+    Stream.latest.send('setup-state', waitingFrame);
+    await until(() => reads.length === 2);
+    reads[1].reject(new TypeError('Failed to fetch'));
+    await settle();
+    await settle();
+    expect(latest.checkout.userCode).toBe('K7QM-4XPT');
+    // Any other refusal (a 500 or 403) keeps the shown code too; only a 404 says none waits.
+    Stream.latest.send('setup-state', waitingFrame);
+    await until(() => reads.length === 3);
+    reads[2].resolve(Response.json({ error: 'Something broke.' }, { status: 500 }));
+    await settle();
+    await settle();
+    expect(latest.checkout.userCode).toBe('K7QM-4XPT');
+    Stream.latest.send('setup-state', waitingFrame);
+    await until(() => reads.length === 4);
+    reads[3].resolve(Response.json({ error: 'No device code is waiting.' }, { status: 404 }));
+    await until(() => latest.checkout?.userCode === null);
+    expect(latest.checkout).toMatchObject({ state: 'waiting', userCode: null, expiresAt: null });
+    stop();
+  });
+
+  it('tries the read again while the checkout waits and no code is shown yet', async () => {
+    const app = fixture();
+    const reads = codeNetwork();
+    let latest: any;
+    const stop = app.localSetupSource.subscribe((data: any) => { latest = data; });
+    Stream.latest.send('setup-state', waitingFrame);
+    await until(() => reads.length === 1);
+    reads[0].reject(new TypeError('Failed to fetch'));
+    // No new frame arrives; the page asks again on its own after a short wait.
+    const deadline = Date.now() + 5000;
+    while (reads.length < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(reads.length).toBe(2);
+    reads[1].resolve(Response.json({ userCode: 'K7QM-4XPT', expiresAt: null }));
+    await until(() => latest.checkout?.userCode === 'K7QM-4XPT');
+    stop();
+  }, 10_000);
+
+  it('keeps asking however many reads fail, until the checkout no longer waits', async () => {
+    const app = fixture();
+    const reads = codeNetwork();
+    const stop = app.localSetupSource.subscribe(() => {});
+    // The page's wait between tries runs at once here, so the test does not sit through each one.
+    const realSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = ((run: () => void, ms?: number) => realSetTimeout(run, ms && ms >= 1000 ? 0 : ms)) as typeof setTimeout;
+    try {
+      Stream.latest.send('setup-state', waitingFrame);
+      // More failed reads than any small count of tries would allow: the page still asks again.
+      for (let failed = 0; failed < 8; failed++) {
+        await until(() => reads.length === failed + 1);
+        reads[failed].reject(new TypeError('Failed to fetch'));
+      }
+      await until(() => reads.length === 9);
+      // The checkout stopped waiting (the installer reported it failed): the failed read is not tried again.
+      Stream.latest.send('setup-state', { status: 'pending', alreadyPro: false, checkout: { state: 'failed', error: 'Checkout did not finish.' } });
+      reads[8].reject(new TypeError('Failed to fetch'));
+      await new Promise((resolve) => realSetTimeout(resolve, 100));
+      expect(reads.length).toBe(9);
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      stop();
+    }
   });
 });

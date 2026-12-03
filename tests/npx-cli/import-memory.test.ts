@@ -63,6 +63,28 @@ const supermemoryArgs = ['--from', 'supermemory', '--source-account', 'fixture-a
 const mem0Page = (...rows: unknown[]) => () => ({ count: rows.length, next: null, results: rows });
 
 describe('provider import contracts', () => {
+  test('nullable Mem0 lifecycle imports and preserves original provenance', () => {
+    const source = { ...row(), lifecycle_state: null };
+    const plan = planImport([source], mem0);
+    expect(plan.notes).toHaveLength(1);
+    expect(plan.skipped).toBe(0);
+    expect((plan.notes[0].metadata.importSource as { record: unknown }).record).toEqual(source);
+    expect(source.lifecycle_state).toBeNull();
+  });
+  test('nullable lifecycle still skips replaced and expired memories', () => {
+    const plan = planImport([
+      { ...row('replaced-null'), lifecycle_state: null, replaced_by: 'replacement' },
+      { ...row('expired-null'), lifecycle_state: null, expiration_date: '2020-01-01' },
+    ], mem0);
+    expect(plan.notes).toHaveLength(0);
+    expect(plan.skipped).toBe(2);
+  });
+  test('nullable lifecycle exception does not accept other invalid values', () => {
+    for (const lifecycle_state of ['', false, 0, {}, []]) {
+      expect(() => planImport([{ ...row(), lifecycle_state }], mem0)).toThrow('lifecycle');
+    }
+  });
+
   test('Mem0 uses a scoped read POST, sequential pages and no supplied next URL', async () => {
     const requests: Array<{ url: string; init?: RequestInit }> = [];
     const responses = [{ count: 2, next: 'https://other.invalid/steal', previous: null, results: [row()] }, { count: 2, next: null, previous: 'ignored', results: [row('m2')] }];
@@ -343,6 +365,15 @@ describe('provider import contracts', () => {
     const result = await applyImport(plan, async () => ({ success: true, duplicate: true, id: 1, project: mem0.project }));
     expect(result).toEqual({ imported: 0, existing: 3 });
   });
+  test('keeps an absolute --project path for worker exclusion checks while matching the normalized confirmation', async () => {
+    const plan = planImport([row('m1'), row('m2')], { ...mem0, project: '/tmp/my-app' });
+    expect(plan.notes.map(note => note.project)).toEqual(['/tmp/my-app', '/tmp/my-app']);
+    let nextId = 1;
+    const first = await applyImport(plan, async () => ({ success: true, id: nextId++, project: 'my-app' }));
+    expect(first).toEqual({ imported: 2, existing: 0 });
+    const replay = await applyImport(plan, async () => ({ success: true, duplicate: true, id: 1, project: 'my-app' }));
+    expect(replay).toEqual({ imported: 0, existing: 2 });
+  });
   test('a worker refusal is reported plainly, without promising that a rerun resumes', async () => {
     const plan = planImport([row(), row('m2')], mem0);
     const words: string[] = [];
@@ -356,6 +387,9 @@ describe('provider import contracts', () => {
       words.push(refused);
     }
     expect(words.join('\n')).toContain('CLAUDE_MEM_EXCLUDED_PROJECTS');
+    // project_excluded has two causes; the words cover both, each with a way out that is not refused again.
+    expect(words.join('\n')).toContain('If this folder matches, run the command from a folder that is not excluded');
+    expect(words.join('\n')).toContain('If the --project path matches, name a project that is not excluded');
     for (const retryable of [async () => { throw new Error('synthetic outage'); }, async () => ({ success: false, skipped: true }), async () => ({ success: false, skipped: true, reason: 'a_reason_this_version_does_not_know' })]) {
       expect(await failure(applyImport(plan, retryable))).toContain('Run the same command again to resume');
     }

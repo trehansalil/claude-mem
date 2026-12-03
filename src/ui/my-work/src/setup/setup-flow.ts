@@ -1,16 +1,23 @@
-// The install funnel's step machine. `guardStep` and `nextAfterSavings` copy PROTO
-// finish-setup-revision-09/finish-setup.js:3-23 (`guardRoute`, `nextAfterSavings`), adapted to the decided path in
-// .scratch/funnel-gui/SCREEN-PATH.md, with the initial installation added: Install → Scan → Reveal → Storage choice → Token Savings (result only) → Checkout (On The
-// Go only) → Finish Setup → Import (only when there is history to import) → Launch → What's next?.
-// The retired PROTO routes (savings selection, the second usage scan, device, tools, home, trial, cloud-sync) are gone.
+// Storage choice starts checkout for new Cloud customers. Once the installer confirms
+// Cloud Sync, setup goes straight on to Finish Setup. The optional hosted offer no longer
+// interrupts setup: Work View shows it once the first memory has synced (live/work-view-offers.ts).
 
-import { SETUP_STEPS, type SetupBranch, type SetupInstallerStage, type SetupMemoryBilling, type SetupScanPhase, type SetupStep } from '../../../../shared/setup-funnel.ts'
+import { DEFAULT_CLOUD_SYNC_OFFER, SETUP_STEPS, type SetupBranch, type SetupCloudSyncOffer, type SetupInstallerStage, type SetupMemoryBilling, type SetupScanPhase, type SetupStep } from '../../../../shared/setup-funnel.ts'
 export { SETUP_STEPS, type SetupStep }
 
+/**
+ * The screens setup can show. `savings` (the old hosted upsell) stays in SETUP_STEPS because setup telemetry
+ * events from pages that still show it, and cmem.ai's funnel report, name it; the worker's event check must keep
+ * accepting them. No path routes to it any more (guardStep sends a request for it on), so it has no screen.
+ */
+export type RoutedSetupStep = Exclude<SetupStep, 'savings'>
+/** The screens setup can show, in SETUP_STEPS order. */
+export const ROUTED_SETUP_STEPS = SETUP_STEPS.filter((step): step is RoutedSetupStep => step !== 'savings')
+
 export type MemoryBranch = SetupBranch
-/** Who generates memories: CMEM Pro (hosted) or the person's own token plan. On The Go is always hosted (gap G1). */
+/** Who generates memories: a legacy hosted choice or the person's existing provider. */
 export type MemoryBilling = SetupMemoryBilling
-export type HistoryImportStatus = 'none' | 'available' | 'running' | 'complete' | 'skipped'
+export type HistoryImportStatus = 'none' | 'available' | 'running' | 'complete'
 
 export interface SetupFlowState {
   /** Agent integrations must finish installing before the memory scan begins. */
@@ -29,7 +36,8 @@ export interface SetupFlowState {
   scanReview: boolean
   branch: MemoryBranch
   memoryBilling: MemoryBilling
-  /** Already paying for Pro: On The Go is pre-selected and checkout is skipped. */
+  cloudSyncOffer: SetupCloudSyncOffer
+  /** Existing Cloud Sync or Pro configuration: keep it and skip a new checkout. */
   alreadyPro: boolean
   /** The prompt scan finished without an error. */
   scanComplete: boolean
@@ -40,7 +48,6 @@ export interface SetupFlowState {
   scanSkipped: boolean
   revealContinued: boolean
   choiceContinued: boolean
-  savingsComplete: boolean
   checkoutReviewed: boolean
   finishTools: string[]
   importStatus: HistoryImportStatus
@@ -49,33 +56,39 @@ export interface SetupFlowState {
 
 export function initialFlowState(alreadyPro: boolean): SetupFlowState {
   return {
-    installationComplete: true, installConfirmed: true, installReview: false, scanReview: false, branch: 'go', memoryBilling: 'hosted', alreadyPro, scanComplete: false, scanSkipped: false,
-    revealContinued: false, choiceContinued: false, savingsComplete: false, checkoutReviewed: false, finishTools: [], importStatus: 'none', setupComplete: false,
+    installationComplete: true, installConfirmed: true, installReview: false, scanReview: false, branch: 'go', memoryBilling: 'existing', cloudSyncOffer: DEFAULT_CLOUD_SYNC_OFFER, alreadyPro, scanComplete: false, scanSkipped: false,
+    revealContinued: false, choiceContinued: false, checkoutReviewed: false, finishTools: [], importStatus: 'none', setupComplete: false,
   }
 }
 
-export function nextAfterSavings(state: Pick<SetupFlowState, 'branch' | 'alreadyPro'>): 'checkout' | 'finish-setup' {
-  return state.branch === 'go' && !state.alreadyPro ? 'checkout' : 'finish-setup'
+type PlanState = Pick<SetupFlowState, 'branch' | 'alreadyPro' | 'checkoutReviewed'>
+
+function needsCheckout(state: PlanState): boolean {
+  return state.branch === 'go' && !state.alreadyPro
+}
+
+export function nextAfterChoice(state: PlanState): 'checkout' | 'finish-setup' {
+  return needsCheckout(state) && !state.checkoutReviewed ? 'checkout' : 'finish-setup'
 }
 
 /** The installer's report on the choice. */
 export type InstallerStage = SetupInstallerStage
 
 /** The installer has applied the choice: the worker refuses a different one for the rest of this installer run. */
-export function choiceLocked(stage: InstallerStage | null | undefined): boolean {
-  return !!stage && stage !== 'waiting-for-choice' && stage !== 'failed'
+export function choiceLocked(stage: InstallerStage | null | undefined, checkoutRequested = false): boolean {
+  return checkoutRequested || (!!stage && stage !== 'waiting-for-choice' && stage !== 'failed')
 }
 
 /** Restore the worker's committed storage choice without replacing a choice being edited in this visit. */
-export function hydrateSetupChoice(state: SetupFlowState, saved: Pick<SetupFlowState, 'branch' | 'memoryBilling'> | null,
+export function hydrateSetupChoice(state: SetupFlowState, saved: (Pick<SetupFlowState, 'branch' | 'memoryBilling'> & { cloudSyncOffer?: SetupCloudSyncOffer }) | null,
   locallyEdited: boolean, stage: InstallerStage | null | undefined): SetupFlowState {
   if (!saved || (locallyEdited && !choiceLocked(stage))
-    || (state.branch === saved.branch && state.memoryBilling === saved.memoryBilling)) return state
-  return { ...state, branch: saved.branch, memoryBilling: saved.memoryBilling }
+    || (state.branch === saved.branch && state.memoryBilling === saved.memoryBilling && state.cloudSyncOffer === (saved.cloudSyncOffer ?? DEFAULT_CLOUD_SYNC_OFFER))) return state
+  return { ...state, branch: saved.branch, memoryBilling: saved.memoryBilling, cloudSyncOffer: saved.cloudSyncOffer ?? DEFAULT_CLOUD_SYNC_OFFER }
 }
 
 const BEFORE_CHOICE: SetupStep[] = ['scan', 'reveal']
-const AFTER_SAVINGS: SetupStep[] = ['checkout', 'finish-setup', 'import', 'launch', 'workspace']
+const AFTER_PLAN: SetupStep[] = ['finish-setup', 'import', 'launch', 'workspace']
 
 /** The scan is behind the person: it finished, or they chose to skip it after it stopped. */
 export const scanPassed = (state: Pick<SetupFlowState, 'scanComplete' | 'scanSkipped'>) => state.scanComplete || state.scanSkipped
@@ -91,17 +104,18 @@ export function scanMovesOn(requested: SetupStep, state: Pick<SetupFlowState, 'i
 }
 
 /** The step to show for a requested step: an earlier one when a decision it depends on hasn't been made yet. */
-export function guardStep(step: SetupStep, state: SetupFlowState): SetupStep {
+export function guardStep(step: SetupStep, state: SetupFlowState): RoutedSetupStep {
   if (!state.installationComplete) return 'install'
   if (step === 'install') return state.installReview ? 'install' : scanPassed(state) ? 'reveal' : 'scan'
   if (!SETUP_STEPS.includes(step)) return 'scan'
-  if (step !== 'scan' && !scanPassed(state)) return 'scan'
+  if (step !== 'scan' && !scanPassed(state) && !state.choiceContinued) return 'scan'
   if (!BEFORE_CHOICE.includes(step) && !state.revealContinued) return 'reveal'
   if (![...BEFORE_CHOICE, 'choice'].includes(step) && !state.choiceContinued) return 'choice'
-  if (AFTER_SAVINGS.includes(step) && !state.savingsComplete) return 'savings'
-  const afterSavings = nextAfterSavings(state)
-  if (step === 'checkout' && afterSavings !== 'checkout') return afterSavings
-  if (step !== 'checkout' && AFTER_SAVINGS.includes(step) && afterSavings === 'checkout' && !state.checkoutReviewed) return 'checkout'
+  const next = nextAfterChoice(state)
+  // Never routed (RoutedSetupStep): a request for the old hosted offer goes on to the step after the choice.
+  if (step === 'savings') return next
+  if (step === 'checkout' && !needsCheckout(state)) return next
+  if (AFTER_PLAN.includes(step) && next !== 'finish-setup') return next
   if (step === 'import' && (state.branch !== 'go' || state.importStatus !== 'running')) return 'finish-setup'
   if ((step === 'launch' || step === 'workspace') && (!state.setupComplete || state.finishTools.length === 0)) return 'finish-setup'
   return step
@@ -120,10 +134,10 @@ export const PROGRESS_STEP_WORDS: Record<SetupProgressStep, string> = {
 }
 
 /** Which bar step each screen belongs to. */
-export const PROGRESS_STEP_OF_SCREEN: Record<SetupStep, SetupProgressStep> = {
+export const PROGRESS_STEP_OF_SCREEN: Record<RoutedSetupStep, SetupProgressStep> = {
   install: 'tools',
   scan: 'memory', reveal: 'memory',
-  choice: 'plan', savings: 'plan', checkout: 'plan',
+  choice: 'plan', checkout: 'plan',
   'finish-setup': 'connect', import: 'connect',
   launch: 'done', workspace: 'done',
 }
@@ -141,13 +155,13 @@ const PROGRESS_STEP_DONE: Record<SetupProgressStep, (state: SetupFlowState) => b
   // Only the worker's word: a page that could not reach it does not know the tools were installed.
   tools: (state) => state.installConfirmed,
   memory: (state) => state.revealContinued,
-  plan: (state) => state.savingsComplete && (nextAfterSavings(state) !== 'checkout' || state.checkoutReviewed),
+  plan: (state) => state.choiceContinued && nextAfterChoice(state) === 'finish-setup',
   connect: (state) => state.setupComplete,
   // The page leaves setup when the last step is done, so the bar never shows it ticked.
   done: () => false,
 }
 
-export function progressStepState(item: SetupProgressStep, screen: SetupStep, state: SetupFlowState): SetupProgressState {
+export function progressStepState(item: SetupProgressStep, screen: RoutedSetupStep, state: SetupFlowState): SetupProgressState {
   if (PROGRESS_STEP_OF_SCREEN[screen] === item) return 'current'
   return PROGRESS_STEP_DONE[item](state) ? 'done' : 'upcoming'
 }
@@ -156,25 +170,20 @@ export function progressStepState(item: SetupProgressStep, screen: SetupStep, st
 export interface SetupBackFacts {
   /** This run started at the install screen (the installer asked the browser to choose the tools). */
   hasInstallStep: boolean
-  /** The installer applied the storage choice, so Token Savings can no longer change it. */
+  /** The choice was applied or its checkout was requested. */
   choiceLocked: boolean
 }
 
 /** Back's target from each screen: the screen before it on this person's path, or null where there is none. */
-const PREVIOUS_STEP: Record<SetupStep, (state: SetupFlowState, facts: SetupBackFacts) => SetupStep | null> = {
+const PREVIOUS_STEP: Record<RoutedSetupStep, (state: SetupFlowState, facts: SetupBackFacts) => SetupStep | null> = {
   // The first screen: nothing comes before it.
   install: () => null,
   // The finished installation can be looked at again (read-only); without an install screen the scan comes first.
   scan: (_, facts) => facts.hasInstallStep ? 'install' : null,
   reveal: () => 'scan',
   choice: () => 'reveal',
-  // The storage choice only while it can still change. Once the installer applied it, the worker refuses a different
-  // one, so a new pick on that screen would silently turn back into the applied one (the same rule as Finish Setup's).
-  savings: (_, facts) => facts.choiceLocked ? null : 'choice',
-  checkout: () => 'savings',
-  // Checkout comes back first on On The Go. Otherwise Token Savings, unless the installer already applied the choice
-  // there: the worker refuses a different one, so going back could only fail.
-  'finish-setup': (state, facts) => nextAfterSavings(state) === 'checkout' ? 'checkout' : facts.choiceLocked ? null : 'savings',
+  checkout: (_, facts) => facts.choiceLocked ? null : 'choice',
+  'finish-setup': (state, facts) => needsCheckout(state) ? 'checkout' : facts.choiceLocked ? null : 'choice',
   import: () => 'finish-setup',
   // Launch only plays on the way forward; Back from either end of it returns to Finish Setup.
   launch: () => 'finish-setup',
@@ -182,7 +191,7 @@ const PREVIOUS_STEP: Record<SetupStep, (state: SetupFlowState, facts: SetupBackF
 }
 
 /** Where Back goes from `step` (passed through guardStep by the page like any request), or null to hide Back. */
-export function previousStep(step: SetupStep, state: SetupFlowState, facts: SetupBackFacts): SetupStep | null {
+export function previousStep(step: RoutedSetupStep, state: SetupFlowState, facts: SetupBackFacts): SetupStep | null {
   return PREVIOUS_STEP[step](state, facts)
 }
 
@@ -192,7 +201,7 @@ export function previousStep(step: SetupStep, state: SetupFlowState, facts: Setu
  * and failed all wait for the person.
  */
 export const SCAN_PHASE_RUNNING: Record<SetupScanPhase, boolean> = {
-  idle: true, reading: true, checking: true, saving: true, 'awaiting-consent': false, uploading: true, done: false, failed: false,
+  idle: true, reading: true, checking: true, saving: true, organizing: true, 'awaiting-consent': false, uploading: true, done: false, failed: false,
 }
 
 /** The rule callers ask: whether the scan is running in `phase`. */

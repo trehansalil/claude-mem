@@ -3,7 +3,7 @@ import { createHash } from 'crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from 'fs';
 import { parseEnv } from 'util';
 import { basename, join } from 'path';
-import { ENV_PROXY_VARS } from '../supervisor/env-sanitizer.js';
+import { ENV_PROXY_VARS, sanitizeEnv } from '../supervisor/env-sanitizer.js';
 import { logger } from '../utils/logger.js';
 import { paths } from './paths.js';
 import { readJsonFileWithBom, stripUtf8Bom } from './atomic-json.js';
@@ -390,6 +390,21 @@ export function buildIsolatedEnv(includeCredentials: boolean = true): Record<str
   return isolatedEnv;
 }
 
+/** Credentials for both the OpenCode login probe and its headless run. */
+export function buildOpenCodeEnv(): NodeJS.ProcessEnv {
+  const env = sanitizeEnv(buildIsolatedEnv());
+  const anthropic = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL'] as const;
+  // Keep an explicitly configured gateway and its credentials together. Otherwise
+  // OpenCode can use its shell login, including the endpoint that goes with it.
+  if (!anthropic.some(key => env[key]) && (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN)) {
+    for (const key of anthropic) {
+      const value = process.env[key];
+      if (value) env[key] = value;
+    }
+  }
+  return env;
+}
+
 /**
  * Async variant of buildIsolatedEnv() that reads the OAuth token from the
  * platform-native credential store at the moment of spawn. Use this at SDK
@@ -397,6 +412,7 @@ export function buildIsolatedEnv(includeCredentials: boolean = true): Record<str
  *
  * Behavior per OAuthTokenResult:
  *   - present: inject as CLAUDE_CODE_OAUTH_TOKEN env var, clear stale marker.
+ *     A stored login close to expiry is left to the CLI instead (#6650).
  *   - expired: do NOT inject. Log re-login message. Write stale marker so
  *     the session-start hook can surface the message to the user.
  *   - absent: proceed without the token. Worker may fall back to
@@ -524,6 +540,18 @@ export async function buildIsolatedEnvWithFreshOAuth(
 
   switch (result.kind) {
     case 'present':
+      // #6650: a child given the token by env keeps it for its whole run and
+      // cannot refresh it. Claude Code refreshes a stored login in its last
+      // minutes and revokes the old token, so near expiry the child reads
+      // the store itself, as it does once the login has lapsed.
+      if (result.source !== 'env-fallback' && isNearExpiry(result.expiresAt)) {
+        logger.info('OAUTH', 'Stored Claude Code login is about to be refreshed; leaving it to the CLI', {
+          source: result.source,
+          expiresAt: result.expiresAt,
+        });
+        clearStaleMarker();
+        break;
+      }
       isolatedEnv.CLAUDE_CODE_OAUTH_TOKEN = result.token;
       logger.info('OAUTH', 'Injected fresh CLAUDE_CODE_OAUTH_TOKEN at spawn-time', {
         source: result.source,
@@ -586,6 +614,17 @@ export function hasAnthropicAuthToken(): boolean {
 /** Whether a JWT `exp` (ms) has passed. An opaque `claude setup-token` token has none and never counts as expired. */
 function isPastExpiry(expiresAt: number | undefined): boolean {
   return expiresAt !== undefined && expiresAt <= Date.now();
+}
+
+/**
+ * #6650: how long before expiry a stored login stops being injected. Claude
+ * Code refreshes in the last 5 minutes, and the observers revoked in #6650
+ * had been running for up to 6 minutes by then.
+ */
+const STORED_LOGIN_REFRESH_MARGIN_MS = 15 * 60_000;
+
+function isNearExpiry(expiresAt: number | undefined): boolean {
+  return expiresAt !== undefined && expiresAt - STORED_LOGIN_REFRESH_MARGIN_MS <= Date.now();
 }
 
 /**

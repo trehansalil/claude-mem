@@ -27,10 +27,13 @@ import { assertCanonicalDecimal, type ContentKind } from '../../../sync/Canonica
 import type { CloudSync } from '../../../sync/CloudSync.js';
 import { emitContextInvalidation } from '../../../../shared/context-invalidation.js';
 import { parseProjectList } from '../../../../shared/project-list.js';
-import { LISTING_OFFSET_CAP_MESSAGE, MAX_LISTING_OFFSET, capListingPage } from '../../../../shared/listing-offset-cap.js';
+import { resolveDateBound } from '../../../../shared/date-bounds.js';
+import { AppError } from '../../../server/ErrorHandler.js';
+import { listingOffsetCapMessage, capListingPage } from '../../../../shared/listing-offset-cap.js';
 import { parseStringListField } from '../../../sync/string-list-field.js';
 import { projectReadKeysFor } from '../../search/project-where-filter.js';
 import { scheduleChromaRowCleanup, type IndexedRowKind } from '../../../sync/chroma-row-cleanup.js';
+import { eraseDeliverableReviews } from '../../../work-view/automatic-deliverable-reviews.js';
 import { withObservationMedia } from '../../../media/feed.js';
 import type { StoredSummary, StoredUserPrompt } from '../../../sync/ChromaSync.js';
 import { ChromaSyncState } from '../../../sync/ChromaSyncState.js';
@@ -216,6 +219,9 @@ function describeImportRowIssues(error: z.ZodError): string {
     .join('; ');
 }
 
+/** Epoch milliseconds as a plain decimal, the shape /api/tool-uses always accepted. */
+const EPOCH_MS_DECIMAL = /^\d+(\.\d+)?$/;
+
 export class DataRoutes extends BaseRouteHandler {
   constructor(
     private paginationHelper: PaginationHelper,
@@ -352,6 +358,22 @@ export class DataRoutes extends BaseRouteHandler {
       return Number.isFinite(parsed) ? parsed : undefined;
     };
 
+    // A bound that is not a date answers 400 (resolveDateBound). Read as a
+    // plain number it became undefined, so the filter was dropped and the
+    // listing returned rows from every date. A repeated parameter arrives as
+    // an array and is refused for the same reason. A plain decimal keeps its
+    // old meaning of epoch milliseconds, including short ones like 0, which
+    // the resolver would otherwise read as a year.
+    const asDateBound = (value: unknown, boundary: 'start' | 'end'): number | undefined => {
+      if (value === undefined) return undefined;
+      if (typeof value !== 'string') {
+        throw new AppError(`date${boundary === 'start' ? 'Start' : 'End'} must be given once, as a date or epoch milliseconds`, 400, 'INVALID_DATE');
+      }
+      const text = value.trim();
+      if (text.length === 0) return undefined;
+      return resolveDateBound(EPOCH_MS_DECIMAL.test(text) ? Number(text) : text, boundary);
+    };
+
     const toolName = asString(req.query.tool_name ?? req.query.toolName);
 
     const requestedOffset = asNumber(req.query.offset);
@@ -359,8 +381,9 @@ export class DataRoutes extends BaseRouteHandler {
       this.badRequest(res, 'offset must be a non-negative integer');
       return;
     }
-    if (requestedOffset !== undefined && requestedOffset > MAX_LISTING_OFFSET) {
-      this.badRequest(res, LISTING_OFFSET_CAP_MESSAGE);
+    const listingCap = listingOffsetCapMessage(requestedOffset);
+    if (listingCap !== null) {
+      this.badRequest(res, listingCap);
       return;
     }
 
@@ -371,8 +394,8 @@ export class DataRoutes extends BaseRouteHandler {
       toolName: toolName ? toolName.split(',').map(part => part.trim()).filter(Boolean) : undefined,
       agentId: asString(req.query.agentId),
       platformSource,
-      dateStart: asNumber(req.query.dateStart),
-      dateEnd: asNumber(req.query.dateEnd),
+      dateStart: asDateBound(req.query.dateStart, 'start'),
+      dateEnd: asDateBound(req.query.dateEnd, 'end'),
       limit: asNumber(req.query.limit),
       offset: requestedOffset,
       orderBy: req.query.orderBy === 'date_asc' ? 'date_asc' : 'date_desc',
@@ -635,7 +658,7 @@ export class DataRoutes extends BaseRouteHandler {
       return;
     }
 
-    res.json(store.getProjectCatalog());
+    res.json(store.getProjectCatalog(req.query.includeCheckoutPaths === 'true'));
   });
 
   private handleGetSessions = this.wrapHandler((req: Request, res: Response): void => {
@@ -643,8 +666,9 @@ export class DataRoutes extends BaseRouteHandler {
     const project = BaseRouteHandler.firstString(req.query.project);
     const requestedLimit = Number(BaseRouteHandler.firstString(req.query.limit));
     const requestedOffset = Number(BaseRouteHandler.firstString(req.query.offset));
-    if (Number.isFinite(requestedOffset) && requestedOffset > MAX_LISTING_OFFSET) {
-      this.badRequest(res, LISTING_OFFSET_CAP_MESSAGE);
+    const listingCap = listingOffsetCapMessage(Number.isFinite(requestedOffset) ? requestedOffset : undefined);
+    if (listingCap !== null) {
+      this.badRequest(res, listingCap);
       return;
     }
     const offset = Number.isFinite(requestedOffset) && requestedOffset > 0 ? requestedOffset : undefined;
@@ -767,6 +791,7 @@ export class DataRoutes extends BaseRouteHandler {
         SELECT COUNT(*) AS n FROM deliverables
         WHERE content_session_id = ? AND platform_source = ?
       `).get(contentSessionId, platformSource) as { n: number };
+      eraseDeliverableReviews(store, platformSource, contentSessionId);
       store.db.prepare(`
         DELETE FROM deliverables WHERE content_session_id = ? AND platform_source = ?
       `).run(contentSessionId, platformSource);
@@ -802,7 +827,22 @@ export class DataRoutes extends BaseRouteHandler {
     // messages they hold, so a stuck-looking queue can be told apart from a
     // busy one. Reporting only — nothing here resumes or discards them.
     const abandonedStallSessions = this.sessionManager.getAbandonedStallSessions();
-    res.json({ isProcessing, queueDepth, parkedSessions, lastSuccessfulStoreAt, abandonedStallSessions });
+    // #6391 — additive: live inputs discarded by expiry over this worker's
+    // lifetime. Expired work is never replayed, so a rising counter is the only
+    // signal that a parallel-session burst outran the observer.
+    const expiredObserverInputs = this.sessionManager.getExpiredObserverInputCount();
+    // Additive: parked inputs (never resent) evicted to keep the buffer's hard
+    // caps while new live input arrives.
+    const evictedParkedObserverInputs = this.sessionManager.getEvictedParkedObserverInputCount();
+    res.json({
+      isProcessing,
+      queueDepth,
+      parkedSessions,
+      lastSuccessfulStoreAt,
+      abandonedStallSessions,
+      expiredObserverInputs,
+      evictedParkedObserverInputs,
+    });
   });
 
   private parsePaginationParams(req: Request, res: Response): { offset: number; limit: number; project?: string; platformSource?: string; contentSessionId?: string } | null {
@@ -812,8 +852,9 @@ export class DataRoutes extends BaseRouteHandler {
     // Same ceiling as the server plane's feeds and the jobs listing: a deep
     // OFFSET makes SQLite scan and discard every skipped row on the shared
     // connection (#5495 showed how one caller can starve the rest).
-    if (offset > MAX_LISTING_OFFSET) {
-      this.badRequest(res, LISTING_OFFSET_CAP_MESSAGE);
+    const listingCap = listingOffsetCapMessage(offset);
+    if (listingCap !== null) {
+      this.badRequest(res, listingCap);
       return null;
     }
     // SQLite interprets a negative LIMIT as unbounded, including limit + 1

@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import {
   DESKTOP_MOUSE_FLAGS, REPOSITORY_ROOT, UNTHROTTLED_TIMER_FLAGS, chromeExecutablePath, compileBrowserFixture, connectToPage,
-  failOnCiWithoutChrome, htmlResponse, launchChrome, scriptResponse, withTimeout, type DevToolsPage, type OwnedChrome,
+  failOnCiWithoutChrome, htmlResponse, launchChrome, myWorkFontResponse, scriptResponse, withTimeout, type DevToolsPage, type OwnedChrome,
 } from '../../helpers/chrome-devtools';
 import { CONTENT_BODY_MAX_BYTES } from '../../../src/shared/cloud-sync-limits';
 import { HISTORY_IMPORT_BATCH } from '../../../src/shared/setup-funnel';
@@ -20,7 +20,7 @@ failOnCiWithoutChrome('CI requires Chrome for the setup flow touch-size, type-si
  * - every control on the page is at least 44px tall on a phone (plan rule 6, touch-target-size);
  * - no visible text is under 14px;
  * - a finished scan moves on to the Reveal by itself, and Back goes where the flow says, pressed for real;
- * - the Reveal's pictures stay 64px on a phone, and "Skip the scan" does nothing while "Try again" runs;
+ * - the Reveal's pictures are Codex's 40px row tile on a phone, and "Continue with new work" does nothing while "Try again" runs;
  * - "Stop import" ends the upload and returns to Finish Setup, and only the person's press starts it again (E9);
  * - the launch hands over to the workspace when it did before Phase 8, and plays once;
  * - the DeepSeek Harness profile keeps the worker's limit and says when a paste is cut;
@@ -42,10 +42,37 @@ async function compileSetupPage() {
   const bundle = compileBrowserFixture(`
     import React from './src/ui/my-work/node_modules/react';
     import { createRoot } from './src/ui/my-work/node_modules/react-dom/client';
+    import * as ReactDOM from './src/ui/my-work/node_modules/react-dom';
     import SetupPage from './src/ui/my-work/src/setup/setup-page';
     import { LaunchScreen } from './src/ui/my-work/src/setup/screens/launch-screen';
     import { InstallScreen } from './src/ui/my-work/src/setup/screens/install-screen';
+    import { SetupStepBar } from './src/ui/my-work/src/setup/screens/step-bar';
+    import { FOCUS_OVERVIEW_FIRST_AREAS } from './src/ui/my-work/src/setup/screens/reveal-screen';
+    import { ROUTED_SETUP_STEPS, initialFlowState } from './src/ui/my-work/src/setup/setup-flow';
+    import { keptFocusAreas } from './src/ui/my-work/src/live/focus-overview';
+    import { SAMPLE_FOCUS_AREAS } from './src/ui/my-work/src/data-goals';
     window.React = React;
+    // The Reveal's numbers from their one definition: the rows it lists first, and the sample's kept focus areas.
+    window.revealCounts = { firstAreas: FOCUS_OVERVIEW_FIRST_AREAS, keptSampleAreas: keptFocusAreas(SAMPLE_FOCUS_AREAS).length };
+    // The step bar alone on each screen, in the page's language and its own frame, so setup's stylesheet sizes it:
+    // for every screen, each step's name (its text, its box, how many lines it takes) and its state.
+    window.stepBarNames = () => ROUTED_SETUP_STEPS.map((step) => {
+      const host = document.createElement('div');
+      document.body.append(host);
+      const root = createRoot(host);
+      ReactDOM.flushSync(() => root.render(<div className="cmem-setup"><main className="setup-main"><SetupStepBar step={step} flow={initialFlowState(false)} /></main></div>));
+      const names = [...host.querySelectorAll('.step-bar li')].map((li) => {
+        const name = li.querySelector('.step-name');
+        const range = document.createRange();
+        range.selectNodeContents(name);
+        const box = name.getBoundingClientRect();
+        return { state: li.dataset.state, text: name.textContent, left: box.left, right: box.right, width: box.width, lines: range.getClientRects().length };
+      });
+      const sideways = document.documentElement.scrollWidth > innerWidth;
+      root.unmount();
+      host.remove();
+      return { step, names, sideways };
+    });
     // The install screen alone with DeepSeek Harness picked, which the sample's catalog has not: the profile field.
     window.mountInstall = () => {
       const host = document.createElement('div');
@@ -145,6 +172,10 @@ async function withSetupPage(query: string, viewport: { width: number; height: n
     if (path === '/fixture.js') return scriptResponse(bundle);
     if (path === '/app.css') return new Response(styles, { headers: { 'Content-Type': 'text/css' } });
     if (path === '/fixture-ready') { markReady(); return new Response('ready'); }
+    // My Work's own fonts, so the first-screen checks measure the type people see, on every platform (CI's fallback
+    // face is wider than Geist).
+    const font = myWorkFontResponse(path);
+    if (font) return font;
     return await worker?.handle(request) ?? new Response('not found', { status: 404 });
   } });
   const pageUrl = `${server.url.href}?${worker ? '' : 'source=sample&'}setup=1${query}`;
@@ -196,25 +227,32 @@ const uploadRun = (changes: object = {}) => ({
 type FakeWorker = ReturnType<typeof fakeWorker>;
 /**
  * A worker for the page's own source (no `?source=sample`), in this process: setup's reads, its event stream (`send`
- * writes a frame, `drop` ends every stream so the page's EventSource reconnects), telemetry, the storage choice, and the
- * upload's start and stop, which play `run` the way the worker does: every change goes out as a `setup-import` frame
- * before the request's answer. Every request is recorded. Nothing here reaches a real worker or cmem.ai.
+ * writes a frame, `drop` ends every stream so the page's EventSource reconnects), telemetry, the storage choice (the
+ * first `refuseChoices` of them refused, as a worker not waiting for one answers), and the upload's start and stop, which
+ * play `run` the way the worker does: every change goes out as a `setup-import` frame before the request's answer. Every
+ * request is recorded. Nothing here reaches a real worker or cmem.ai.
  */
-function fakeWorker(initialRun: object) {
+function fakeWorker(initialRun: object, setupChanges: object = {}, scanChanges: object = {}, refuseChoices = 0) {
   const requests: Array<{ method: string; path: string; body: any }> = [];
   const streams = new Set<ReadableStreamDefaultController<Uint8Array>>();
   const encoder = new TextEncoder();
   let connections = 0;
   let run: any = initialRun;
+  let persisted = setupChanges;
   const state = () => ({
     status: 'pending', alreadyPro: true, choice: null, install: null, checkout: null, installer: null,
     history: { projects: 3, sessions: 24, observations: 128 }, historyImport: run, backgroundWorkRunning: [],
+    ...persisted,
   });
   const frame = (event: string, data: unknown) => encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   const send = (event: string, data: unknown) => {
     for (const stream of [...streams]) {
       try { stream.enqueue(frame(event, data)); } catch { streams.delete(stream); /* The page closed that stream. */ }
     }
+  };
+  const reportSetup = (changes: object) => {
+    persisted = { ...persisted, ...changes };
+    send('setup-state', state());
   };
   const update = (changes: object) => { run = { ...run, ...changes }; send('setup-import', run); };
   const handle = async (request: Request): Promise<Response | null> => {
@@ -238,10 +276,19 @@ function fakeWorker(initialRun: object) {
       }), { headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' } });
     }
     if (route === 'GET /api/setup/state') return Response.json(state());
-    if (route === 'GET /api/setup/scan') return Response.json({ agents: [{ id: 'claude-code', label: 'Claude Code', detected: true, prompts: 3 }], percent: 100, phase: 'done', done: true, error: null, improveProduct: true, uploadedAgents: [] });
+    if (route === 'GET /api/setup/scan') return Response.json({ agents: [{ id: 'claude-code', label: 'Claude Code', detected: true, prompts: 3 }], percent: 100, phase: 'done', done: true, error: null, improveProduct: true, uploadedAgents: [], ...scanChanges });
     if (route === 'GET /api/setup/telemetry') return Response.json({ context: { setup_flow_id: '0f8fad5b-d9cb-469f-a165-70867728950e', already_pro: true } });
     if (route === 'POST /api/setup/telemetry') return Response.json({ ok: true });
-    if (route === 'POST /api/setup/choice') return Response.json(state());
+    if (route === 'POST /api/setup/choice') {
+      if (refuseChoices > 0) {
+        refuseChoices--;
+        return Response.json({ error: 'The installer is not waiting for a storage choice yet.' }, { status: 409 });
+      }
+      const { openCheckout, ...choice } = body;
+      const stage = choice.branch === 'home' ? 'home-ready' : state().alreadyPro ? 'go-kept-existing-pro' : 'go-awaiting-checkout';
+      reportSetup({ choice, installer: { stage }, checkout: openCheckout ? { state: 'waiting', error: null } : null });
+      return Response.json(state());
+    }
     if (route === 'POST /api/setup/import') {
       // One run at a time: a start while one runs answers with that run and starts nothing.
       if (run.state === 'running') return Response.json(run, { status: 202 });
@@ -260,24 +307,157 @@ function fakeWorker(initialRun: object) {
     return Response.json({ error: `The fake worker has no ${route}.` }, { status: 404 });
   };
   return {
-    handle, send, state,
+    handle, send, state, reportSetup,
     setRun(next: object) { run = next; },
     connections: () => connections,
     drop() { for (const stream of [...streams]) { streams.delete(stream); stream.close(); } },
     /** The page's POSTs other than telemetry, in order. */
     posts: () => requests.filter((entry) => entry.method === 'POST' && entry.path !== '/api/setup/telemetry').map((entry) => entry.path),
     telemetry: () => requests.filter((entry) => entry.method === 'POST' && entry.path === '/api/setup/telemetry').map((entry) => entry.body),
+    choices: () => requests.filter((entry) => entry.method === 'POST' && entry.path === '/api/setup/choice').map((entry) => entry.body),
   };
 }
 
-/** From the first screen to Finish Setup on the page's own source: the fake worker's scan is done and the person has Pro. */
+(chromeExecutablePath ? it : it.skip)('one monthly trial click on the reveal opens checkout and uses the original scan after activation', async () => {
+  const worker = fakeWorker(uploadRun({ state: 'idle' }), { alreadyPro: false });
+  await withSetupPage('', { width: 390, height: 844, phone: true }, async page => {
+    await page.atStep('reveal');
+    const copy = await page.browser.evaluate<string>(`document.querySelector('.reveal-trial').textContent`);
+    expect(copy).toContain('No card needed for your first 30 days. Continue for $12/month if you choose.');
+    await page.browser.evaluate(`(() => { const button = document.querySelector('.reveal-trial .primary'); button.click(); button.click(); })()`);
+    await page.atStep('checkout');
+    expect(worker.choices()).toEqual([{ branch: 'go', memoryBilling: 'existing', cloudSyncOffer: 'cloud_sync_monthly', shareWorkView: true, openCheckout: true }]);
+    expect(await page.browser.evaluate(`!!document.querySelector('a[href="https://cmem.ai/hosted-tokens"]')`)).toBe(false);
+    worker.reportSetup({ checkout: { state: 'paid', error: null }, alreadyPro: true });
+    // The confirmed trial goes straight on to Finish Setup: the hosted offer waits for Work View.
+    await page.atStep('finish-setup');
+    expect(await page.browser.evaluate(`!!document.querySelector('a[href="https://cmem.ai/hosted-tokens"]')`)).toBe(false);
+    expect(worker.posts()).toEqual(['/api/setup/choice']);
+    expect(worker.telemetry().filter(e => e.event === 'setup_step_viewed').map(e => e.step)).not.toContain('choice');
+  }, worker);
+}, 30_000);
+
+(chromeExecutablePath ? it : it.skip)('starting with new work still offers the monthly trial without an upload', async () => {
+  await withSetupPage('&scan=consent', { width: 390, height: 844, phone: true }, async page => {
+    await install(page);
+    await page.atStep('scan');
+    await page.until(`!!document.querySelector('.scan-consent .install-option input')`, 'the scan consent');
+    const primary = '.setup-actions .primary';
+    expect(await page.browser.evaluate(`document.querySelector('${primary}').textContent.trim()`)).toBe('Find my focus areas');
+    await page.press('.scan-consent .install-option input');
+    await page.press(primary, 'Continue with new work');
+    await page.atStep('reveal');
+    expect(await page.browser.evaluate(`document.querySelector('#reveal-title').textContent`)).toBe('Start with your next session');
+    expect(await page.browser.evaluate(`document.querySelector('.reveal-trial p').textContent`)).toContain('your next session');
+    await page.press(primary, 'Try Cloud Sync free for 30 days');
+    await page.atStep('checkout');
+  });
+}, 45_000);
+
+(chromeExecutablePath ? it : it.skip)('the annual Cloud choice reaches checkout with its price and existing-provider intent intact', async () => {
+  const worker = fakeWorker(uploadRun({ state: 'idle' }), { alreadyPro: false });
+  await withSetupPage('', { width: 390, height: 844, phone: true }, async page => {
+    await page.atStep('reveal');
+    await page.press('.setup-actions .text-action', 'Annual or local setup');
+    await page.atStep('choice');
+    expect(await page.browser.evaluate(`document.querySelector('input[name="cloud-sync-offer"]:checked').value`)).toBe('cloud_sync_monthly');
+    await page.press('input[value="cloud_sync_annual"]');
+    expect(await page.browser.evaluate(`document.querySelector('.is-go .card-price').textContent`)).toBe('$99 today · $99/year · No trial');
+    expect(await page.browser.evaluate(`[...document.querySelectorAll('.cloud-sync-offer')].every(label => label.getBoundingClientRect().height >= 44)`)).toBe(true);
+    await page.press('.setup-actions .primary', 'Get annual Cloud Sync for $99');
+    await page.atStep('checkout');
+    const receipt = await page.browser.evaluate<string>(`document.querySelector('.checkout-receipt').textContent`);
+    expect(receipt).toContain('Due today$99');
+    expect(receipt).toContain('$99 / year');
+    expect(receipt).toContain('No trial.');
+    expect(receipt).not.toContain('30 days');
+    // No line of the bundle a choice saved before Cloud Sync was sold alone (CMEM Pro and its price).
+    expect(receipt).not.toContain('CMEM Pro');
+    expect(worker.choices()).toEqual([{ branch: 'go', memoryBilling: 'existing', cloudSyncOffer: 'cloud_sync_annual', shareWorkView: true, openCheckout: true }]);
+    expect(await page.browser.evaluate(`!!document.querySelector('a[href="https://cmem.ai/hosted-tokens"]')`)).toBe(false);
+    worker.reportSetup({ checkout: { state: 'failed', error: 'Checkout cancelled' } });
+    await page.until(`document.querySelector('.setup-error')?.textContent.includes('Checkout didn’t finish')`, 'the failed checkout');
+    expect(await page.step()).toBe('checkout');
+    worker.reportSetup({ alreadyPro: true, checkout: { state: 'paid', error: null } });
+    await page.atStep('finish-setup');
+    expect(await page.browser.evaluate(`!!document.querySelector('a[href="https://cmem.ai/hosted-tokens"]')`)).toBe(false);
+    expect(worker.posts()).toEqual(['/api/setup/choice']);
+  }, worker);
+}, 30_000);
+
+(chromeExecutablePath ? it : it.skip)('a refused Reveal trial keeps its alert, at the top, when a choice from the worker takes the trial away', async () => {
+  const worker = fakeWorker(uploadRun({ state: 'idle' }), { alreadyPro: false }, {}, 1);
+  await withSetupPage('', { width: 1440, height: 900, phone: false }, async page => {
+    await page.atStep('reveal');
+    await page.until(`!!document.querySelector('.reveal-trial .primary')`, 'the trial');
+    await page.press('.reveal-trial .primary');
+    // Drawn by the trial row, right above its retry.
+    await page.until(`!!document.querySelector('.reveal-trial .setup-refusal [role=alert]')`, 'the refusal in the trial row');
+    // The save landed after all (the answer was lost) or the installer applied a choice: the worker reports it, and the
+    // Reveal no longer offers the trial. The failure must still be said, now at the top, with nothing to retry there.
+    worker.reportSetup({ choice: { branch: 'go', memoryBilling: 'existing', cloudSyncOffer: 'cloud_sync_monthly' } });
+    await page.until(`!document.querySelector('.reveal-trial')`, 'the trial row gone');
+    expect(await page.step()).toBe('reveal');
+    expect(await page.browser.evaluate(`document.querySelector('#setup-main > .setup-error [data-slot=alert-title]')?.textContent.trim() ?? null`)).toBe('Couldn’t save your storage choice.');
+    expect(await page.browser.evaluate(`[...document.querySelectorAll('.setup-error button')].map((el) => el.textContent.trim()).filter((text) => text === 'Try again')`)).toEqual([]);
+    expect(worker.posts()).toEqual(['/api/setup/choice']);
+  }, worker);
+}, 30_000);
+
+(chromeExecutablePath ? it : it.skip)('an explicit At Home choice finishes locally without checkout or a hosted offer', async () => {
+  const worker = fakeWorker(uploadRun({ state: 'idle' }), { alreadyPro: false });
+  await withSetupPage('', { width: 1440, height: 900, phone: false }, async page => {
+    await page.atStep('reveal');
+    await page.press('.setup-actions .text-action', 'Annual or local setup');
+    await page.atStep('choice');
+    await page.press('input[name="memory-option"][value="home"]');
+    await page.press('.setup-actions .primary', 'Use this computer');
+    await page.atStep('finish-setup');
+    expect(worker.choices()).toEqual([{ branch: 'home', memoryBilling: 'existing' }]);
+    expect(worker.posts()).toEqual(['/api/setup/choice']);
+  }, worker);
+}, 30_000);
+
+// A reload resumes the original plan without dispatching a choice or opening another browser tab.
+for (const plan of [
+  { name: 'annual Cloud Sync', choice: { branch: 'go', memoryBilling: 'existing', cloudSyncOffer: 'cloud_sync_annual' }, stage: 'go-awaiting-checkout', alreadyPro: false, next: 'checkout' },
+  { name: 'legacy hosted Pro', choice: { branch: 'go', memoryBilling: 'hosted' }, stage: 'go-awaiting-checkout', alreadyPro: false, next: 'checkout' },
+  { name: 'confirmed monthly trial', choice: { branch: 'go', memoryBilling: 'existing', cloudSyncOffer: 'cloud_sync_monthly' }, stage: 'go-awaiting-checkout', alreadyPro: true, checkout: { state: 'paid' }, next: 'finish-setup' },
+  // The worker restarted and lost its in-memory scan: the confirmed trial still reopens on Finish Setup, not the scan.
+  { name: 'confirmed trial after the worker lost its scan', choice: { branch: 'go', memoryBilling: 'existing' }, stage: 'go-awaiting-checkout', alreadyPro: true, checkout: { state: 'paid' }, scan: { phase: 'idle', done: false, agents: [] }, next: 'finish-setup' },
+  { name: 'existing Cloud access', choice: { branch: 'go', memoryBilling: 'existing' }, stage: 'go-kept-existing-pro', alreadyPro: true, next: 'finish-setup' },
+  { name: 'existing credentials with interrupted checkout', choice: { branch: 'go', memoryBilling: 'existing' }, stage: 'go-kept-existing-pro', alreadyPro: true, checkout: { state: 'waiting' }, next: 'finish-setup' },
+  { name: 'existing credentials with confirmed trial', choice: { branch: 'go', memoryBilling: 'existing' }, stage: 'go-kept-existing-pro', alreadyPro: true, checkout: { state: 'paid' }, next: 'finish-setup' },
+  { name: 'At Home', choice: { branch: 'home', memoryBilling: 'existing' }, stage: 'home-ready', alreadyPro: false, next: 'finish-setup' },
+]) {
+  (chromeExecutablePath ? it : it.skip)(`reloading setup preserves the applied ${plan.name} choice`, async () => {
+    const worker = fakeWorker(uploadRun({ state: 'idle' }), { alreadyPro: plan.alreadyPro, choice: plan.choice, installer: { stage: plan.stage }, checkout: plan.checkout ?? null }, plan.scan);
+    await withSetupPage('', { width: 390, height: 844, phone: true }, async page => {
+      await page.atStep(plan.next);
+      expect(worker.posts()).toEqual([]);
+    }, worker);
+  }, 30_000);
+}
+
+(chromeExecutablePath ? it : it.skip)('a restarted installer that finds connected credentials releases the waiting checkout screen', async () => {
+  const worker = fakeWorker(uploadRun({ state: 'idle' }), {
+    alreadyPro: false, choice: { branch: 'go', memoryBilling: 'existing' },
+    installer: { stage: 'go-awaiting-checkout' }, checkout: { state: 'waiting' },
+  });
+  await withSetupPage('', { width: 390, height: 844, phone: true }, async page => {
+    await page.atStep('checkout');
+    worker.reportSetup({ alreadyPro: true, installer: { stage: 'go-kept-existing-pro' } });
+    await page.atStep('finish-setup');
+    expect(worker.posts()).toEqual([]);
+  }, worker);
+}, 30_000);
+
+/** The fake worker's scan is complete and its existing plan needs no checkout. */
 async function toFinishSetupOnTheWorker(page: SetupWalk) {
   await page.atStep('reveal');
   await page.press('.setup-actions .primary', 'Continue');
   await page.atStep('choice');
-  await page.press('.setup-actions .primary', 'Continue with');
-  await page.atStep('savings');
-  await page.press('.setup-actions .primary', 'Continue with CMEM Pro');
+  await page.press('.setup-actions .primary', 'Continue with my plan');
   await page.atStep('finish-setup');
 }
 
@@ -285,13 +465,14 @@ async function toFinishSetupOnTheWorker(page: SetupWalk) {
 async function install(page: SetupWalk) {
   await page.until(`!!document.querySelector('.install-reinstall input')`, 'install options');
   await page.press('.install-reinstall input');
-  await page.press('.setup-actions .primary', 'Install and continue');
+  await page.press('.setup-actions .primary', 'Set up my agents');
 }
 
 (chromeExecutablePath ? it : it.skip)('setup screens keep the step bar, Back, one navy button, 44px controls and 14px text on a phone', async () => {
   const seen: Record<string, any> = {};
   let thumbs: string[] = [];
   let keptNote: { kept: number; bytes: number; line: string | null } | undefined;
+  let choiceScreen: any;
   await withSetupPage('', { width: 390, height: 844, phone: true }, async (page) => {
     // Measured at rest: an entrance (the workspace's search box grows in over 650ms) would read as a smaller box.
     // Launch is measured while it plays (its controls do not move; its moving tool tiles keep their computed type size).
@@ -301,12 +482,21 @@ async function install(page: SetupWalk) {
     };
     await page.until(`!!document.querySelector('.install-reinstall input')`, 'install options');
     await measure('install');
+    await page.press('.install-agents button', 'Show all agents');
+    const visibleSetupAction = await page.browser.evaluate<boolean>(`(() => {
+      const action = document.querySelector('.install-form button[type=submit]');
+      const rect = action.getBoundingClientRect();
+      return window.scrollY === 0 && rect.top >= 0 && rect.bottom <= window.innerHeight
+        && action.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    })()`);
+    expect(visibleSetupAction).toBe(true);
     await install(page);
     await page.atStep('scan');
     await measure('scan running');
     // The finished scan moves on by itself; its done state is the one Back from the Reveal shows.
     await page.atStep('reveal');
-    // The areas land 900ms after the scan (setup-sample.ts REVEAL_GAP_MS); each row's picture stays 64px on a phone (E4).
+    // The areas land 900ms after the scan (setup-sample.ts REVEAL_GAP_MS); each row's picture is Codex's 40px row tile
+    // (design pass Phase 12, design.css `.sketch-icon`).
     await page.until(`!!document.querySelector('.reveal-thumb')`, 'the focus area rows');
     thumbs = await page.browser.evaluate(`[...document.querySelectorAll('.reveal-thumb')].map((el) => { const box = el.getBoundingClientRect(); return Math.round(box.width) + 'x' + Math.round(box.height); })`);
     await measure('reveal');
@@ -315,19 +505,26 @@ async function install(page: SetupWalk) {
     await measure('scan done');
     await page.press('.setup-actions .primary', 'Continue');
     await page.atStep('reveal');
-    await page.press('.setup-actions .primary', 'Continue');
+    await page.press('.setup-actions .text-action', 'Annual or local setup');
     await page.atStep('choice');
     await measure('choice');
-    await page.press('.setup-actions .primary', 'Continue with');
-    await page.atStep('savings');
-    await measure('savings');
-    await page.press('.setup-actions .primary', 'Continue with CMEM Pro');
+    // Two compact options on a phone (design pass Phase 12, Codex D16): the chosen one, the line on what Cloud Sync
+    // syncs (shown, not only read out) and the button that goes on are all whole on the first 390 × 844 screen, nothing
+    // scrolled. The option not chosen keeps its three lines for screen readers only.
+    choiceScreen = await page.browser.evaluate(`(() => {
+      const bottom = (selector) => Math.round(document.querySelector(selector).getBoundingClientRect().bottom);
+      const about = document.querySelector('.cloud-sync-about').getBoundingClientRect();
+      const hidden = document.querySelector('.memory-card:not(:has(.memory-radio:checked)) .card-gets');
+      return { scrollY, innerHeight, chosen: bottom('.memory-card:has(.memory-radio:checked)'), about: Math.round(about.bottom),
+        aboutShown: about.height > 20 && about.top >= 0, button: bottom('.setup-actions .primary'),
+        otherLinesRead: hidden.textContent.length > 0, otherLinesShown: hidden.getBoundingClientRect().height > 1 };
+    })()`);
+    await page.press('.setup-actions .primary', 'Try Cloud Sync free for 30 days');
     await page.atStep('checkout');
     await measure('checkout');
-    await page.press('.setup-actions .primary', 'Open checkout');
     await page.atStep('finish-setup');
     await measure('finish setup');
-    await page.press('.setup-actions .primary', 'Continue');
+    await page.press('.setup-actions .primary', 'Finish setup');
     await page.until(`['launch', 'workspace'].includes(document.querySelector('.cmem-setup')?.dataset.step)`, 'launch');
     if (await page.step() === 'launch') await measure('launch', false);
     await page.atStep('workspace');
@@ -355,14 +552,19 @@ async function install(page: SetupWalk) {
     expect(result.step, label).toBe(label === 'finish setup' ? 'finish-setup' : label.split(' ')[0]);
     expect(result.coarse, label).toBe(true);
     expect(result.barSteps, label).toBe(5);
-    expect(result.back, label).toBe(label === 'install' ? 0 : 1);
+    expect(result.back, label).toBe(label === 'install' || label === 'checkout' ? 0 : 1);
     expect(result.navy.length, label).toBeLessThanOrEqual(1);
     expect(result.short, label).toEqual([]);
     expect(result.small, label).toEqual([]);
   }
-  expect(Object.keys(seen)).toEqual(expect.arrayContaining(['install', 'scan running', 'scan done', 'reveal', 'choice', 'savings', 'checkout', 'finish setup', 'workspace']));
+  expect(Object.keys(seen)).toEqual(expect.arrayContaining(['install', 'scan running', 'scan done', 'reveal', 'choice', 'checkout', 'finish setup', 'workspace']));
   expect(thumbs.length).toBeGreaterThan(0);
-  expect([...new Set(thumbs)]).toEqual(['64x64']);
+  expect([...new Set(thumbs)]).toEqual(['40x40']);
+  expect(choiceScreen.scrollY).toBe(0);
+  expect(choiceScreen.aboutShown).toBe(true);
+  for (const part of ['chosen', 'about', 'button']) expect(choiceScreen[part], part).toBeLessThanOrEqual(choiceScreen.innerHeight);
+  expect(choiceScreen.otherLinesRead).toBe(true);
+  expect(choiceScreen.otherLinesShown).toBe(false);
   // Cut below the 120,000 characters pasted, to within one synced record (CONTENT_BODY_MAX_BYTES), and the line under
   // the box says how many characters were kept.
   expect(keptNote!.kept).toBeGreaterThan(80_000);
@@ -371,6 +573,36 @@ async function install(page: SetupWalk) {
   expect(keptNote!.line).toBe(`Only the first ${keptNote!.kept.toLocaleString('en-US')} characters are kept.`);
 // The sample walk takes about 20s (an 8s scan plus each screen's sample delays); 90s allows a slow shared runner.
 }, 90_000);
+
+(chromeExecutablePath ? it : it.skip)('on a phone the step bar shows the current step\'s name whole on one line, in Russian too', async () => {
+  let bars: Array<{ step: string; sideways: boolean; names: Array<{ state: string; text: string; left: number; right: number; width: number; lines: number }> }> = [];
+  await withSetupPage('', { width: 390, height: 844, phone: true }, async (page) => {
+    await page.until(`!!document.querySelector('.setup-lang-select')`, 'the language choice');
+    // Russian, picked in the page's own language choice: two of its step names ("Инструменты", "Подключение") are wider
+    // than a fifth of the phone's bar, where showing every name broke them inside the word.
+    await page.browser.evaluate(`(() => { const select = document.querySelector('.setup-lang-select');
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, 'ru');
+      select.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    await page.until(`document.documentElement.lang === 'ru'`, 'the page in Russian');
+    bars = await page.browser.evaluate('window.stepBarNames()');
+  });
+  expect(bars.length).toBeGreaterThan(0);
+  for (const { step, names, sideways } of bars) {
+    expect(sideways, step).toBe(false);
+    const current = names.filter((name) => name.state === 'current');
+    expect(current, step).toHaveLength(1);
+    const [shown] = current;
+    expect(shown.text, step).toMatch(/[А-Яа-яЁё]/);
+    expect(shown.lines, `${step}: ${shown.text}`).toBe(1);
+    expect(shown.left, step).toBeGreaterThanOrEqual(0);
+    expect(shown.right, step).toBeLessThanOrEqual(390);
+    // The other names stay for screen readers (with their words), in no box anyone sees.
+    for (const other of names.filter((name) => name.state !== 'current')) {
+      expect(other.text.length, step).toBeGreaterThan(0);
+      expect(other.width, `${step}: ${other.text}`).toBeLessThanOrEqual(1);
+    }
+  }
+}, 60_000);
 
 (chromeExecutablePath ? it : it.skip)('Back goes where the flow says, the scan moves on by itself, and a failed hand-off stays on its own screen', async () => {
   // `&installer=on`: the sample installer applies the storage choice, which locks it. `&fail=choice`: the first
@@ -384,9 +616,12 @@ async function install(page: SetupWalk) {
     expect(await row()).toEqual({ back: 'dimmed', waiting: 'Back waits while the scan runs.', forward: [] });
     // Nothing is pressed: the finished scan opens the Reveal by itself.
     await page.atStep('reveal');
-    // With the sample's four areas the bottom row stays on the first 1440×900 screen (Phase 8 checklist; the areas land
-    // 900ms after the scan, setup-sample.ts REVEAL_GAP_MS).
-    await page.until(`document.querySelectorAll('.reveal-area').length === 4`, 'the focus area rows');
+    // The first areas (FOCUS_OVERVIEW_FIRST_AREAS of the sample's kept ones), "Show all" and the trial's buttons stay on
+    // the first 1440×900 screen (design pass Phase 12; the areas land 900ms after the scan, setup-sample.ts REVEAL_GAP_MS).
+    const { firstAreas, keptSampleAreas } = await page.browser.evaluate<{ firstAreas: number; keptSampleAreas: number }>('window.revealCounts');
+    expect(keptSampleAreas).toBeGreaterThan(firstAreas);
+    await page.until(`document.querySelectorAll('.reveal-area').length === ${firstAreas} && !!document.querySelector('.reveal-links button')`, 'the focus area rows');
+    expect(await page.browser.evaluate(`document.querySelector('.reveal-links button').textContent.trim()`)).toBe(`Show all ${keptSampleAreas} focus areas`);
     expect(await page.browser.evaluate(`Math.round([...document.querySelectorAll('.setup-actions')].pop().getBoundingClientRect().bottom + scrollY)`)).toBeLessThan(900);
 
     // Back from the Reveal shows the finished scan and stays there; Back again shows the finished installation.
@@ -403,24 +638,25 @@ async function install(page: SetupWalk) {
     expect(await page.step()).toBe('scan');
     await page.press('.setup-actions .primary', 'Continue');
     await page.atStep('reveal');
-    await page.press('.setup-actions .primary', 'Continue');
+    await page.press('.setup-actions .text-action', 'Annual or local setup');
     await page.atStep('choice');
     await page.press('.setup-back');
     await page.atStep('reveal');
-    await page.press('.setup-actions .primary', 'Continue');
+    await page.press('.setup-actions .text-action', 'Annual or local setup');
     await page.atStep('choice');
-    await page.press('.setup-actions .primary', 'Continue with');
-    await page.atStep('savings');
-
-    // The refused choice: its alert, with Try again, on Token Savings only.
-    await page.press('.setup-actions .primary', 'Continue with CMEM Pro');
+    await page.press('.setup-actions .primary', 'Try Cloud Sync free for 30 days');
     await page.until(`window.alerts().includes('Couldn’t save your storage choice.')`, 'the refused choice');
-    expect(await page.step()).toBe('savings');
-    expect(await page.browser.evaluate(`[...document.querySelectorAll('.setup-error button')].some((el) => el.textContent.trim() === 'Try again')`)).toBe(true);
-    // Not sent yet, so the choice can still change: Back is there, and the alert follows it to no other screen.
-    await page.press('.setup-back');
-    await page.atStep('choice');
-    expect(await alerts()).toEqual([]);
+    expect(await page.step()).toBe('choice');
+    // One retry control (Codex D16): the screen's own button says it sends the choice again, the alert sits right above
+    // it with no Try again of its own, and the chosen option stays selected.
+    expect(await page.browser.evaluate(`[...document.querySelectorAll('.setup-error button')].some(el => el.textContent.trim() === 'Try again')`)).toBe(false);
+    expect(await row()).toEqual({ back: 'on', waiting: null, forward: ['Retry saving choice'] });
+    expect(await page.browser.evaluate(`!!document.querySelector('.setup-refusal [role=alert]') && document.querySelector('.setup-refusal').nextElementSibling.classList.contains('setup-actions')`)).toBe(true);
+    // The alert lands where the button was and pushes it below the first 1440 × 900 screen; the page scrolls just far
+    // enough that the retry is whole on screen again, with the alert's title still above it (shared.tsx SetupRefusal).
+    await page.until(`(() => { const box = document.querySelector('.setup-actions .primary').getBoundingClientRect(); return scrollY > 0 && box.top >= 0 && box.bottom <= innerHeight; })()`, 'the retry in view');
+    expect(await page.browser.evaluate(`document.querySelector('.setup-refusal [data-slot=alert-title]').getBoundingClientRect().top >= 0`)).toBe(true);
+    expect(await page.browser.evaluate(`document.querySelector('input[name="memory-option"]:checked').value`)).toBe('go');
     await page.press('.setup-back');
     await page.atStep('reveal');
     expect(await alerts()).toEqual([]);
@@ -429,27 +665,22 @@ async function install(page: SetupWalk) {
     expect(await alerts()).toEqual([]);
     await page.press('.setup-actions .primary', 'Continue');
     await page.atStep('reveal');
-    await page.press('.setup-actions .primary', 'Continue');
+    await page.press('.setup-actions .text-action', 'Annual or local setup');
     await page.atStep('choice');
-    await page.press('.setup-actions .primary', 'Continue with');
-    await page.atStep('savings');
+    await page.press('.setup-actions .primary', 'Try Cloud Sync free for 30 days');
+    await page.atStep('checkout');
     expect(await alerts()).toEqual([]);
-
-    // Sent and applied by the installer: Checkout → Back → Token Savings, and no Back to the choice from there.
-    await page.press('.setup-actions .primary', 'Continue with CMEM Pro');
-    await page.atStep('checkout');
-    await page.press('.setup-back');
-    await page.atStep('savings');
-    expect((await row()).back).toBe('none');
-    await page.press('.setup-actions .primary', 'Continue with CMEM Pro');
-    await page.atStep('checkout');
-    await page.press('.setup-actions .primary', 'Open checkout');
+    // The receipt and the hand-off sit side by side on a desktop, so the screen's button stays on the first 1440 × 900
+    // screen (as in 17.0.2), whatever the hand-off holds: here while it waits, with the device code once the sample
+    // reports it, and below once paid.
+    const checkoutRowBottom = `Math.round([...document.querySelectorAll('.setup-actions')].pop().getBoundingClientRect().bottom + scrollY)`;
+    expect(await page.browser.evaluate(`document.querySelector('.checkout-handoff').getBoundingClientRect().top === document.querySelector('.checkout-receipt').getBoundingClientRect().top`)).toBe(true);
+    expect(await page.browser.evaluate(checkoutRowBottom)).toBeLessThan(900);
     await page.atStep('finish-setup');
-
-    // A paid checkout reached by Back goes on with Continue; it never offers to open checkout again.
     await page.press('.setup-back');
     await page.atStep('checkout');
-    expect(await row()).toEqual({ back: 'on', waiting: null, forward: ['Continue'] });
+    expect(await row()).toEqual({ back: 'none', waiting: null, forward: ['Continue'] });
+    expect(await page.browser.evaluate(checkoutRowBottom)).toBeLessThan(900);
     await page.press('.setup-actions .primary', 'Continue');
     await page.atStep('finish-setup');
   });
@@ -461,42 +692,54 @@ async function install(page: SetupWalk) {
   await withSetupPage('&scan=failed&fail=choice', { width: 1440, height: 900, phone: false }, async (page) => {
     await install(page);
     await page.atStep('scan');
-    await page.until(`!!document.querySelector('.setup-actions .secondary')`, 'the stopped scan');
-    await page.press('.setup-actions .secondary', 'Skip the scan');
+    await page.until(`!!document.querySelector('.scan-recovery .secondary')`, 'the stopped scan');
+    await page.press('.scan-recovery .secondary', 'Continue with new work');
     await page.atStep('reveal');
-    await page.press('.setup-actions .primary', 'Continue');
+    await page.press('.setup-actions .text-action', 'Annual or local setup');
     await page.atStep('choice');
-    await page.press('.setup-actions .primary', 'Continue with');
-    await page.atStep('savings');
-    await page.press('.setup-actions .primary', 'Continue with CMEM Pro');
+    await page.press('.setup-actions .primary', 'Try Cloud Sync free for 30 days');
     await page.until(`window.alerts().includes('Couldn’t save your storage choice.')`, 'the refused choice');
     // Nothing retries by itself: 2s is longer than any sample delay (checkout answers in 1.5s, setup-sample.ts), so a
     // timed retry would have moved the page by now.
     await Bun.sleep(2_000);
-    expect(await page.step()).toBe('savings');
-    await page.press('.setup-error button', 'Try again');
+    expect(await page.step()).toBe('choice');
+    // The button says it retries only while the refused option is chosen; another option gets its own words.
+    const button = () => page.browser.evaluate<string>(`document.querySelector('.setup-actions .primary').textContent.trim()`);
+    expect(await button()).toBe('Retry saving choice');
+    await page.press('input[name="memory-option"][value="home"]');
+    expect(await button()).toBe('Use this computer');
+    await page.press('input[name="memory-option"][value="go"]');
+    expect(await button()).toBe('Retry saving choice');
+    await page.press('input[name="cloud-sync-offer"][value="cloud_sync_annual"]');
+    expect(await button()).toStartWith('Get annual Cloud Sync for');
+    await page.press('input[name="cloud-sync-offer"][value="cloud_sync_monthly"]');
+    expect(await button()).toBe('Retry saving choice');
+    // The alert stays up through the switches: it says what happened to the press that was refused.
+    expect(await page.browser.evaluate('window.alerts()')).toEqual(['Couldn’t save your storage choice.']);
+    await page.press('.setup-actions .primary', 'Retry saving choice');
     await page.atStep('checkout');
     expect(await page.browser.evaluate('window.alerts()')).toEqual([]);
   });
 // About 6s: the scan stops at 3.2s; 90s allows a slow shared runner.
 }, 90_000);
 
-(chromeExecutablePath ? it : it.skip)('"Skip the scan" does nothing while "Try again" is starting the scan', async () => {
+(chromeExecutablePath ? it : it.skip)('"Continue with new work" does nothing while "Try again" is starting the scan', async () => {
   // `&scan=failed` stops the sample scan at 40% (3.2s). Its Try again answers after 1.2s (setup-sample.ts ANSWER_MS),
   // as a worker does after its round trip, so the walk presses Skip inside that time.
   await withSetupPage('&scan=failed', { width: 1440, height: 900, phone: false }, async (page) => {
-    const skip = `[...document.querySelectorAll('.setup-actions button')].find((el) => el.textContent.trim() === 'Skip the scan')`;
+    // The two ways on sit with the stopped scan's outcome (design pass Phase 12, Codex D15).
+    const skip = `[...document.querySelectorAll('.scan-recovery button')].find((el) => el.textContent.trim() === 'Continue with new work')`;
     await install(page);
     await page.atStep('scan');
     await page.until(`!!(${skip})`, 'the stopped scan');
     expect(await page.browser.evaluate(`${skip}.getAttribute('aria-disabled')`)).toBeNull();
-    await page.press('.setup-actions .primary', 'Try again');
+    await page.press('.scan-recovery .primary', 'Try again');
     expect(await page.browser.evaluate(`${skip}.getAttribute('aria-disabled')`)).toBe('true');
-    await page.press('.setup-actions .secondary', 'Skip the scan');
+    await page.press('.scan-recovery .secondary', 'Continue with new work');
     expect(await page.step()).toBe('scan');
     // The new scan runs to the end and opens the Reveal by itself, with no word of a skip: it was never skipped.
     await page.atStep('reveal');
-    expect(await page.browser.evaluate(`document.querySelector('main').textContent.includes('You skipped this step')`)).toBe(false);
+    expect(await page.browser.evaluate(`document.querySelector('main').textContent.includes('Start with your next session')`)).toBe(false);
   });
 // About 14s: the scan stops at 3.2s, Try again answers in 1.2s, then the new scan plays for 8s; 90s allows a slow shared runner.
 }, 90_000);
@@ -506,13 +749,8 @@ async function toFinishSetup(page: SetupWalk) {
   await install(page);
   // The sample scan plays for 8s, then opens the Reveal by itself.
   await page.atStep('reveal');
-  await page.press('.setup-actions .primary', 'Continue');
-  await page.atStep('choice');
-  await page.press('.setup-actions .primary', 'Continue with');
-  await page.atStep('savings');
-  await page.press('.setup-actions .primary', 'Continue with CMEM Pro');
+  await page.press('.setup-actions .primary', 'Try Cloud Sync free for 30 days');
   await page.atStep('checkout');
-  await page.press('.setup-actions .primary', 'Open checkout');
   await page.atStep('finish-setup');
 }
 
@@ -523,7 +761,7 @@ async function toFinishSetup(page: SetupWalk) {
     const stoppedText = () => page.browser.evaluate(`document.querySelector('.history-stopped')?.innerText ?? null`);
     const startImport = async () => {
       await page.press('.history-permission input');
-      await page.press('.history-actions .import-button', 'Import full history');
+      await page.press('.history-actions .import-button', 'Add saved memories');
       await page.atStep('import');
     };
     await toFinishSetup(page);
@@ -648,7 +886,7 @@ async function toFinishSetup(page: SetupWalk) {
     const form = '#install-fixture form';
     expect(await page.browser.evaluate(`document.querySelector('${form}').textContent`)).not.toMatch(/email|product updates|anything you’d like us to know/i);
     expect(await page.browser.evaluate(`document.querySelectorAll('${form} input[type=email], ${form} textarea').length`)).toBe(0);
-    await page.press('#install-fixture button[type=submit]', 'Install and continue');
+    await page.press('#install-fixture button[type=submit]', 'Set up my agents');
     const submitted = await page.browser.evaluate('window.installs');
     expect(submitted).toHaveLength(1);
     expect(submitted[0]).toMatchObject({ agents: ['dsh'], skills: ['how-it-works'], telemetryEnabled: true });
@@ -694,12 +932,12 @@ async function toFinishSetup(page: SetupWalk) {
 // About 8s: no scan to wait for, a reconnect and a 2s wait; 60s allows a slow shared runner.
 }, 60_000);
 
-(chromeExecutablePath ? it : it.skip)('Import full history on a run already running shows it and counts no start; after Stop, Continue says what it added and what was already there', async () => {
+(chromeExecutablePath ? it : it.skip)('Add saved memories on a run already running shows it and counts no start; after Stop, Continue says what it added and what was already there', async () => {
   const worker = fakeWorker(uploadRun({ sent: 100, imported: 100, percent: 78 }));
   await withSetupPage('', { width: 390, height: 844, phone: true }, async (page) => {
     const importFullHistory = async () => {
       await page.press('.history-permission input');
-      await page.press('.history-actions .import-button', 'Import full history');
+      await page.press('.history-actions .import-button', 'Add saved memories');
       await page.atStep('import');
     };
     await toFinishSetupOnTheWorker(page);

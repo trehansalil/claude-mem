@@ -5,9 +5,11 @@ import { dirname, join } from 'path';
 import { IS_WINDOWS } from '../utils/paths.js';
 import { t3CodeSettingsPath } from '../../services/integrations/T3CodeInstaller.js';
 import { kimiCodeHome } from '../../shared/kimi-paths.js';
+import { mcodeDataDir } from '../../services/integrations/MCodeHooksInstaller.js';
 import { getOpenCodeConfigDirectory } from '../../services/integrations/OpenCodeInstaller.js';
 import { hermesHome } from '../../services/integrations/HermesInstaller.js';
 import { devinConfigPath } from '../../services/integrations/DevinHooksInstaller.js';
+import { hasAgentsAndTranscripts, wellKnownGrokBotAgentDataDirs } from '../../services/integrations/GrokBotInstaller.js';
 import { getGooseConfigPath, getZedSettingsPath } from '../../services/integrations/McpIntegrations.js';
 import { lookupWindowsCommandCandidates } from '../../shared/spawn.js';
 
@@ -55,6 +57,7 @@ function hasVscodeExtension(extensionNameFragment: string): boolean {
 
 export function detectInstalledIDEs(): IDEInfo[] {
   const home = homedir();
+  const grokBotAgentData = process.env.GROK_BOT_AGENT_DATA?.trim();
 
   return [
     {
@@ -106,6 +109,24 @@ export function detectInstalledIDEs(): IDEInfo[] {
       hint: 'hooks integration',
     },
     {
+      id: 'zcode',
+      label: 'ZCode',
+      detected: existsSync(join(home, '.zcode')),
+      hint: 'hooks + MCP integration',
+    },
+    {
+      id: 'mcode',
+      label: 'MiniMax Code',
+      detected: existsSync(mcodeDataDir()) || isCommandInPath('mcode'),
+      hint: 'hooks + MCP integration',
+    },
+    {
+      id: 'muse-code',
+      label: 'Muse Code',
+      detected: existsSync(join(home, '.config', 'muse')),
+      hint: 'hooks + MCP integration',
+    },
+    {
       id: 'cursor',
       label: 'Cursor',
       detected: existsSync(join(home, '.cursor')),
@@ -114,7 +135,10 @@ export function detectInstalledIDEs(): IDEInfo[] {
     {
       id: 'grok-bot',
       label: 'Grok Bot',
-      detected: existsSync(join(home, '.cursor')),
+      // Where discoverGrokBotAgentDataRoot() finds agent data, not the current folder or Cursor's ~/.cursor.
+      detected: grokBotAgentData
+        ? existsSync(grokBotAgentData)
+        : wellKnownGrokBotAgentDataDirs().some(hasAgentsAndTranscripts),
       hint: 'transcript watch + MCP integration',
     },
     {

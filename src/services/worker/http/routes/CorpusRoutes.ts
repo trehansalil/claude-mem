@@ -8,8 +8,12 @@ import { CorpusBuilder } from '../../knowledge/CorpusBuilder.js';
 import type { CorpusAgent } from '../../knowledge/CorpusAgent.js';
 import type { CorpusFilter } from '../../knowledge/types.js';
 import { logger } from '../../../../utils/logger.js';
+import { AppError } from '../../../server/ErrorHandler.js';
 import { isForeignLoopbackBrowserWrite } from './SettingsRoutes.js';
 import { resolveDateBound } from '../../../../shared/date-bounds.js';
+import { CORPUS_STREAM_ABSOLUTE_CAP_MS } from '../../../../servers/corpus-worker-stream.js';
+import { captureEvent } from '../../../telemetry/telemetry.js';
+import { corpusUsageProperties, type CorpusUsageInput } from '../../../telemetry/usage.js';
 
 const stringArrayLike = z.preprocess((value) => {
   if (value === undefined || value === null || value === '') return undefined;
@@ -73,6 +77,14 @@ interface CorpusOutcome {
 /** Comment-line heartbeat cadence for SSE mode (the MCP client's idle window is 30 s). */
 const DEFAULT_CORPUS_SSE_HEARTBEAT_INTERVAL_MS = 10_000;
 
+/**
+ * Absolute wall-clock ceiling for any corpus POST operation, independent of SSE
+ * heartbeats. It is the MCP client's own cap: the client abandons the request
+ * at that point, so the server must give up no later, and a curl caller gets
+ * the same bound instead of none.
+ */
+const DEFAULT_CORPUS_REQUEST_DEADLINE_MS = CORPUS_STREAM_ABSOLUTE_CAP_MS;
+
 // A prime/query can persist the whole corpus after awaiting the SDK. Keep
 // every mutation of that corpus out until it settles, so an older snapshot
 // cannot replace a rebuild or recreate a corpus the owner just deleted.
@@ -88,6 +100,7 @@ function corpusOperationKey(name: string): string {
 
 export interface CorpusRoutesOptions {
   sseHeartbeatIntervalMs?: number;
+  requestDeadlineMs?: number;
 }
 
 function clientAcceptsEventStream(req: Request): boolean {
@@ -114,6 +127,7 @@ function writeSseEvent(res: Response, eventName: 'result' | 'error', data: Recor
  */
 export class CorpusRoutes extends BaseRouteHandler {
   private readonly sseHeartbeatIntervalMs: number;
+  private readonly requestDeadlineMs: number;
   private corpusBuildsInProgress = 0;
 
   constructor(
@@ -124,6 +138,7 @@ export class CorpusRoutes extends BaseRouteHandler {
   ) {
     super();
     this.sseHeartbeatIntervalMs = options.sseHeartbeatIntervalMs ?? DEFAULT_CORPUS_SSE_HEARTBEAT_INTERVAL_MS;
+    this.requestDeadlineMs = options.requestDeadlineMs ?? DEFAULT_CORPUS_REQUEST_DEADLINE_MS;
   }
 
   /**
@@ -134,6 +149,11 @@ export class CorpusRoutes extends BaseRouteHandler {
    */
   corpusBuildsRunning(): number {
     return this.corpusBuildsInProgress;
+  }
+
+  /** One corpus operation, as counts and closed enums. Never the name, filter text, or answer. */
+  private recordCorpus(input: CorpusUsageInput): void {
+    captureEvent('corpus_used', corpusUsageProperties(input));
   }
 
   private async countCorpusBuild<T>(build: () => Promise<T>): Promise<T> {
@@ -180,24 +200,39 @@ export class CorpusRoutes extends BaseRouteHandler {
     req: Request,
     res: Response,
     name: string,
+    startedAt: number,
+    usage: CorpusUsageInput,
     work: (abortController: AbortController) => Promise<CorpusOutcome>
   ): Promise<void> {
+    usage.transport = clientAcceptsEventStream(req) ? 'sse' : 'json';
     // Every mutating corpus route (build, rebuild, prime, query, reprime) runs
     // long Agent SDK work and writes corpus files, so other localhost pages may
     // not trigger it. Origin-less callers (the MCP corpus tools, the CLI) keep
     // the existing loopback-trust model.
     if (isForeignLoopbackBrowserWrite(req)) {
+      this.recordCorpus({ ...usage, status: 403, durationMs: Date.now() - startedAt });
       res.status(403).json({ error: 'Corpus work from a different localhost origin is not allowed' });
       return;
     }
-    if (this.rejectBusyCorpus(res, name)) return;
+    if (this.rejectBusyCorpus(res, name)) {
+      this.recordCorpus({ ...usage, status: 409, durationMs: Date.now() - startedAt });
+      return;
+    }
     const key = corpusOperationKey(name);
     activeCorpusOperations.add(key);
+    // A client disconnect or the request deadline answers the caller at once,
+    // but that is not completion: a build ignores the abort and may still be
+    // writing. Release the corpus only when the work itself settles.
+    let workSettled: Promise<unknown> = Promise.resolve();
+    const releaseCorpus = (): void => { activeCorpusOperations.delete(key); };
     try {
-      await this.runAdmittedCorpusWork(req, res, work);
+      await this.runAdmittedCorpusWork(req, res, startedAt, usage, (abortController) => {
+        const workPromise = work(abortController);
+        workSettled = workPromise;
+        return workPromise;
+      });
     } finally {
-      // Client disconnect is not completion: a build may still be writing.
-      activeCorpusOperations.delete(key);
+      workSettled.then(releaseCorpus, releaseCorpus);
     }
   }
 
@@ -207,20 +242,29 @@ export class CorpusRoutes extends BaseRouteHandler {
     return true;
   }
 
-  private async runAdmittedCorpusWork(
+  private runAdmittedCorpusWork(
     req: Request,
     res: Response,
+    startedAt: number,
+    usage: CorpusUsageInput,
     work: (abortController: AbortController) => Promise<CorpusOutcome>
   ): Promise<void> {
     const abortController = new AbortController();
     let workSettled = false;
+    let clientDisconnected = false;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
     const stopHeartbeat = (): void => {
       if (heartbeatTimer !== null) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
     };
+    const stopDeadline = (): void => {
+      if (deadlineTimer !== null) { clearTimeout(deadlineTimer); deadlineTimer = null; }
+    };
     const abortWhenClientDisconnects = (): void => {
       if (workSettled || abortController.signal.aborted) return;
+      clientDisconnected = true;
       stopHeartbeat();
+      stopDeadline();
       abortController.abort(new Error(`Client disconnected before ${req.path} finished`));
     };
     // Node fires res 'close' on a dropped client; Bun's node:http only fires the
@@ -239,68 +283,141 @@ export class CorpusRoutes extends BaseRouteHandler {
       heartbeatTimer = setInterval(() => res.write(': ping\n\n'), this.sseHeartbeatIntervalMs);
     }
 
-    let outcome: CorpusOutcome | null = null;
-    let failure: Error | null = null;
-    try {
-      outcome = await work(abortController);
-    } catch (error: unknown) {
-      failure = error instanceof Error ? error : new Error(String(error));
-    } finally {
-      workSettled = true;
-      stopHeartbeat();
-      res.off('close', abortWhenClientDisconnects);
-      clientSocket.off('close', abortWhenClientDisconnects);
-    }
+    return new Promise<void>((resolve, reject) => {
+      const finish = (outcome: CorpusOutcome | null, error: unknown): void => {
+        if (workSettled) return;
+        workSettled = true;
+        stopHeartbeat();
+        stopDeadline();
+        res.off('close', abortWhenClientDisconnects);
+        clientSocket.off('close', abortWhenClientDisconnects);
 
-    if (abortController.signal.aborted) {
-      logger.info('HTTP', 'Corpus request abandoned by client; underlying work aborted', {
-        path: req.path,
-        workError: failure?.message,
-      });
-      res.end();
-      return;
-    }
+        const failure = error === null ? null : (error instanceof Error ? error : new Error(String(error)));
 
-    if (!streamAsSse) {
-      if (failure) throw failure;
-      if (outcome!.status === 200) res.json(outcome!.body);
-      else res.status(outcome!.status).json(outcome!.body);
-      return;
-    }
+        const status = clientDisconnected ? 0 : failure ? this.errorStatusCode(failure) : outcome!.status;
+        this.recordCorpus({
+          ...usage,
+          status,
+          disconnected: clientDisconnected,
+          durationMs: Date.now() - startedAt,
+          failureCode: failure instanceof AppError ? failure.code : undefined,
+        });
 
-    // finally: the stream always closes, even if serialising the terminal event throws
-    // (that error still reaches wrapHandler and is logged there).
-    try {
-      if (failure) {
-        // Logs exactly as the JSON mode does; headers are already sent, so it writes nothing.
-        this.handleError(res, failure);
-        writeSseEvent(res, 'error', { ...this.errorResponseBody(failure), status: this.errorStatusCode(failure) });
-      } else if (outcome!.status === 200) {
-        writeSseEvent(res, 'result', outcome!.body);
-      } else {
-        writeSseEvent(res, 'error', { ...outcome!.body, status: outcome!.status });
+        if (clientDisconnected) {
+          logger.info('HTTP', 'Corpus request abandoned by client; underlying work aborted', {
+            path: req.path,
+            workError: failure?.message,
+          });
+          res.end();
+          resolve();
+          return;
+        }
+
+        if (!streamAsSse) {
+          if (failure) {
+            reject(failure);
+            return;
+          }
+          if (outcome!.status === 200) res.json(outcome!.body);
+          else res.status(outcome!.status).json(outcome!.body);
+          resolve();
+          return;
+        }
+
+        // finally: the stream always closes, even if serialising the terminal event throws
+        // (that error still reaches wrapHandler and is logged there).
+        try {
+          if (failure) {
+            // Logs exactly as the JSON mode does; headers are already sent, so it writes nothing.
+            this.handleError(res, failure);
+            writeSseEvent(res, 'error', { ...this.errorResponseBody(failure), status: this.errorStatusCode(failure) });
+          } else if (outcome!.status === 200) {
+            writeSseEvent(res, 'result', outcome!.body);
+          } else {
+            writeSseEvent(res, 'error', { ...outcome!.body, status: outcome!.status });
+          }
+          resolve();
+        } catch (writeError) {
+          reject(writeError);
+        } finally {
+          res.end();
+        }
+      };
+
+      deadlineTimer = setTimeout(() => {
+        if (workSettled || clientDisconnected) return;
+        const deadlineError = new AppError(
+          `Corpus request ${req.path} timed out after ${this.requestDeadlineMs}ms`,
+          504,
+          'CORPUS_REQUEST_TIMEOUT'
+        );
+        if (!abortController.signal.aborted) {
+          abortController.abort(deadlineError);
+        }
+        logger.warn('HTTP', 'Corpus request deadline reached; work aborted, corpus stays locked until the work settles', {
+          path: req.path,
+          deadlineMs: this.requestDeadlineMs,
+        });
+        finish(null, deadlineError);
+      }, this.requestDeadlineMs);
+
+      let workPromise: Promise<CorpusOutcome>;
+      try {
+        workPromise = work(abortController);
+      } catch (syncError) {
+        finish(null, syncError);
+        return;
       }
-    } finally {
-      res.end();
-    }
+      workPromise.then(
+        (outcome) => finish(outcome, null),
+        (error) => finish(null, error)
+      );
+    });
   }
 
   private handleBuildCorpus = this.wrapHandler((req: Request, res: Response) => {
+    const startedAt = Date.now();
     const body = req.body as z.infer<typeof buildCorpusSchema>;
     const dateStart = body.date_start ?? body.dateStart;
     const dateEnd = body.date_end ?? body.dateEnd;
+    const usage: CorpusUsageInput = {
+      action: 'build',
+      status: 200,
+      durationMs: 0,
+      hasDescription: Boolean(body.description),
+      filter: {
+        project: body.project,
+        types: body.types,
+        concepts: body.concepts,
+        files: body.files,
+        query: body.query,
+        date_start: dateStart,
+        date_end: dateEnd,
+        limit: body.limit,
+      },
+    };
     // Reject an unparseable date with a 400 before the long work starts (and
     // before any SSE headers go out). Left alone it reaches the search
     // strategies, whose error handling turns it into a failed or unfiltered build.
-    if (dateStart) resolveDateBound(dateStart, 'start');
-    if (dateEnd) resolveDateBound(dateEnd, 'end');
-    return this.runLongCorpusWork(req, res, body.name, () => this.countCorpusBuild(() => this.buildCorpus(body, dateStart, dateEnd)));
+    try {
+      if (dateStart) resolveDateBound(dateStart, 'start');
+      if (dateEnd) resolveDateBound(dateEnd, 'end');
+    } catch (error) {
+      this.recordCorpus({
+        ...usage,
+        status: error instanceof AppError ? error.statusCode : 400,
+        durationMs: Date.now() - startedAt,
+      });
+      throw error;
+    }
+    return this.runLongCorpusWork(req, res, body.name, startedAt, usage, () => this.countCorpusBuild(() => this.buildCorpus(body, dateStart, dateEnd, usage)));
   });
 
   private async buildCorpus(
     body: z.infer<typeof buildCorpusSchema>,
     dateStart: string | undefined,
     dateEnd: string | undefined,
+    usage: CorpusUsageInput,
   ): Promise<CorpusOutcome> {
     const { name, description, project, types, concepts, files, query, limit } = body;
 
@@ -316,76 +433,115 @@ export class CorpusRoutes extends BaseRouteHandler {
 
     logger.info('SEARCH', 'Building corpus', { name, project, filterKeys: Object.keys(filter) });
     const corpus = await this.corpusBuilder.build(name, description || '', filter);
+    this.noteCorpusStats(usage, corpus);
 
     const { observations, ...metadata } = corpus;
     return { status: 200, body: metadata };
   }
 
+  /** Copies size and type counts onto the usage record. The corpus name stays off it. */
+  private noteCorpusStats(usage: CorpusUsageInput, corpus: { description?: string; session_id: string | null; filter: CorpusFilter; stats: { observation_count: number; token_estimate: number; type_breakdown: Record<string, number> } }): void {
+    usage.observationCount = corpus.stats.observation_count;
+    usage.tokenEstimate = corpus.stats.token_estimate;
+    usage.typeBreakdown = corpus.stats.type_breakdown;
+    usage.wasPrimed = Boolean(corpus.session_id);
+    usage.hasDescription = Boolean(corpus.description);
+    usage.filter = corpus.filter;
+  }
+
   private handleListCorpora = this.wrapHandler((_req: Request, res: Response): void => {
+    const startedAt = Date.now();
     const corpora = this.corpusStore.list();
+    this.recordCorpus({
+      action: 'list',
+      status: 200,
+      durationMs: Date.now() - startedAt,
+      resultCount: corpora.length,
+      primedCount: corpora.filter(corpus => corpus.session_id).length,
+    });
     res.json({
       content: [{ type: 'text', text: JSON.stringify(corpora, null, 2) }]
     });
   });
 
   private handleGetCorpus = this.wrapHandler((req: Request, res: Response): void => {
+    const startedAt = Date.now();
     const name = this.toStringParam(req.params.name);
     const corpus = this.corpusStore.read(name);
 
     if (!corpus) {
+      this.recordCorpus({ action: 'get', status: 404, durationMs: Date.now() - startedAt });
       this.corpusNotFound(res, name);
       return;
     }
 
+    const usage: CorpusUsageInput = { action: 'get', status: 200, durationMs: Date.now() - startedAt };
+    this.noteCorpusStats(usage, corpus);
+    this.recordCorpus(usage);
     const { observations, ...metadata } = corpus;
     res.json(metadata);
   });
 
   private handleDeleteCorpus = this.wrapHandler((req: Request, res: Response): void => {
+    const startedAt = Date.now();
     const name = this.toStringParam(req.params.name);
-    if (this.rejectBusyCorpus(res, name)) return;
+    if (this.rejectBusyCorpus(res, name)) {
+      this.recordCorpus({ action: 'delete', status: 409, durationMs: Date.now() - startedAt });
+      return;
+    }
     const existed = this.corpusStore.delete(name);
 
     if (!existed) {
+      this.recordCorpus({ action: 'delete', status: 404, durationMs: Date.now() - startedAt });
       this.corpusNotFound(res, name);
       return;
     }
 
+    this.recordCorpus({ action: 'delete', status: 200, durationMs: Date.now() - startedAt });
     res.json({ success: true });
   });
 
-  private handleRebuildCorpus = this.wrapHandler((req: Request, res: Response) => this.runLongCorpusWork(req, res, this.toStringParam(req.params.name), () => this.countCorpusBuild(async () => {
-    const name = this.toStringParam(req.params.name);
-    const previousCorpus = this.corpusStore.read(name);
+  private handleRebuildCorpus = this.wrapHandler((req: Request, res: Response) => {
+    const startedAt = Date.now();
+    const usage: CorpusUsageInput = { action: 'rebuild', status: 200, durationMs: 0, forced: req.body?.force === true };
+    return this.runLongCorpusWork(req, res, this.toStringParam(req.params.name), startedAt, usage, () => this.countCorpusBuild(async () => {
+      const name = this.toStringParam(req.params.name);
+      const previousCorpus = this.corpusStore.read(name);
 
-    if (!previousCorpus) return this.corpusNotFoundOutcome(name);
+      if (!previousCorpus) return this.corpusNotFoundOutcome(name);
 
-    const force = req.body?.force === true;
-    const previousCount = previousCorpus.stats.observation_count;
+      const force = req.body?.force === true;
+      usage.forced = force;
+      const previousCount = previousCorpus.stats.observation_count;
 
-    // Build without writing, decide, then write: a rebuild that would shrink the corpus
-    // never touches the stored file unless the caller confirms it with force, so a stale
-    // or wrong filter cannot silently destroy user-created state.
-    const corpus = await this.corpusBuilder.build(name, previousCorpus.description, previousCorpus.filter, { writeFile: false });
-    const newCount = corpus.stats.observation_count;
+      // Build without writing, decide, then write: a rebuild that would shrink the corpus
+      // never touches the stored file unless the caller confirms it with force, so a stale
+      // or wrong filter cannot silently destroy user-created state.
+      const corpus = await this.corpusBuilder.build(name, previousCorpus.description, previousCorpus.filter, { writeFile: false });
+      const newCount = corpus.stats.observation_count;
+      this.noteCorpusStats(usage, corpus);
+      usage.previousObservationCount = previousCount;
+      usage.wasPrimed = Boolean(previousCorpus.session_id);
 
-    if (!force && this.isDestructiveShrink(previousCount, newCount)) {
-      return {
-        status: 409,
-        body: {
-          error: `Rebuild would shrink corpus "${name}" from ${previousCount} to ${newCount} observations`,
-          fix: 'The previous corpus was kept. Re-run with force=true to accept the smaller result, or check the stored date filter.',
-          filter: previousCorpus.filter,
-          previous_count: previousCount,
-          rebuilt_count: newCount,
-        },
-      };
-    }
+      if (!force && this.isDestructiveShrink(previousCount, newCount)) {
+        usage.shrinkRefused = true;
+        return {
+          status: 409,
+          body: {
+            error: `Rebuild would shrink corpus "${name}" from ${previousCount} to ${newCount} observations`,
+            fix: 'The previous corpus was kept. Re-run with force=true to accept the smaller result, or check the stored date filter.',
+            filter: previousCorpus.filter,
+            previous_count: previousCount,
+            rebuilt_count: newCount,
+          },
+        };
+      }
 
-    this.corpusStore.write(corpus);
-    const { observations, ...metadata } = corpus;
-    return { status: 200, body: metadata };
-  })));
+      this.corpusStore.write(corpus);
+      const { observations, ...metadata } = corpus;
+      return { status: 200, body: metadata };
+    }));
+  });
 
   // A rebuild that keeps more than half of a non-trivial corpus is treated as a
   // routine refresh; keeping half or less is a destructive shrink that must be
@@ -395,44 +551,63 @@ export class CorpusRoutes extends BaseRouteHandler {
     return previousCount >= 4 && newCount <= previousCount / 2;
   }
 
-  private handlePrimeCorpus = this.wrapHandler((req: Request, res: Response) => this.runLongCorpusWork(req, res, this.toStringParam(req.params.name), async (abortController) => {
-    const name = this.toStringParam(req.params.name);
-    const corpus = this.corpusStore.read(name);
+  private handlePrimeCorpus = this.wrapHandler((req: Request, res: Response) => {
+    const startedAt = Date.now();
+    const usage: CorpusUsageInput = { action: 'prime', status: 200, durationMs: 0 };
+    return this.runLongCorpusWork(req, res, this.toStringParam(req.params.name), startedAt, usage, async (abortController) => {
+      const name = this.toStringParam(req.params.name);
+      const corpus = this.corpusStore.read(name);
 
-    if (!corpus) return this.corpusNotFoundOutcome(name);
+      if (!corpus) return this.corpusNotFoundOutcome(name);
+      this.noteCorpusStats(usage, corpus);
 
-    const sessionId = await this.knowledgeAgent.prime(corpus, { abortController });
-    return { status: 200, body: { session_id: sessionId, name: corpus.name } };
-  }));
+      const sessionId = await this.knowledgeAgent.prime(corpus, { abortController });
+      return { status: 200, body: { session_id: sessionId, name: corpus.name } };
+    });
+  });
 
-  private handleQueryCorpus = this.wrapHandler((req: Request, res: Response) => this.runLongCorpusWork(req, res, this.toStringParam(req.params.name), async (abortController) => {
-    const name = this.toStringParam(req.params.name);
-    const corpus = this.corpusStore.read(name);
+  private handleQueryCorpus = this.wrapHandler((req: Request, res: Response) => {
+    const startedAt = Date.now();
+    const question = typeof req.body?.question === 'string' ? req.body.question : '';
+    const usage: CorpusUsageInput = { action: 'query', status: 200, durationMs: 0, questionChars: question.length };
+    return this.runLongCorpusWork(req, res, this.toStringParam(req.params.name), startedAt, usage, async (abortController) => {
+      const name = this.toStringParam(req.params.name);
+      const corpus = this.corpusStore.read(name);
 
-    if (!corpus) return this.corpusNotFoundOutcome(name);
+      if (!corpus) return this.corpusNotFoundOutcome(name);
+      this.noteCorpusStats(usage, corpus);
 
-    const { question } = req.body;
-    const result = await this.knowledgeAgent.query(corpus, question, { abortController });
-    return {
-      status: 200,
-      body: {
-        answer: result.answer,
-        session_id: result.session_id,
-        ...(result.observations_sent !== undefined && { observations_sent: result.observations_sent }),
-        ...(result.observations_matching !== undefined && { observations_matching: result.observations_matching }),
-        ...(result.observations_in_corpus !== undefined && { observations_in_corpus: result.observations_in_corpus }),
-        ...(result.observations_truncated !== undefined && { observations_truncated: result.observations_truncated }),
-      },
-    };
-  }));
+      const result = await this.knowledgeAgent.query(corpus, question, { abortController });
+      usage.observationsSent = result.observations_sent;
+      usage.observationsMatching = result.observations_matching;
+      usage.observationsInCorpus = result.observations_in_corpus;
+      usage.observationsTruncated = result.observations_truncated;
+      return {
+        status: 200,
+        body: {
+          answer: result.answer,
+          session_id: result.session_id,
+          ...(result.observations_sent !== undefined && { observations_sent: result.observations_sent }),
+          ...(result.observations_matching !== undefined && { observations_matching: result.observations_matching }),
+          ...(result.observations_in_corpus !== undefined && { observations_in_corpus: result.observations_in_corpus }),
+          ...(result.observations_truncated !== undefined && { observations_truncated: result.observations_truncated }),
+        },
+      };
+    });
+  });
 
-  private handleReprimeCorpus = this.wrapHandler((req: Request, res: Response) => this.runLongCorpusWork(req, res, this.toStringParam(req.params.name), async (abortController) => {
-    const name = this.toStringParam(req.params.name);
-    const corpus = this.corpusStore.read(name);
+  private handleReprimeCorpus = this.wrapHandler((req: Request, res: Response) => {
+    const startedAt = Date.now();
+    const usage: CorpusUsageInput = { action: 'reprime', status: 200, durationMs: 0 };
+    return this.runLongCorpusWork(req, res, this.toStringParam(req.params.name), startedAt, usage, async (abortController) => {
+      const name = this.toStringParam(req.params.name);
+      const corpus = this.corpusStore.read(name);
 
-    if (!corpus) return this.corpusNotFoundOutcome(name);
+      if (!corpus) return this.corpusNotFoundOutcome(name);
+      this.noteCorpusStats(usage, corpus);
 
-    const sessionId = await this.knowledgeAgent.reprime(corpus, { abortController });
-    return { status: 200, body: { session_id: sessionId, name: corpus.name } };
-  }));
+      const sessionId = await this.knowledgeAgent.reprime(corpus, { abortController });
+      return { status: 200, body: { session_id: sessionId, name: corpus.name } };
+    });
+  });
 }
